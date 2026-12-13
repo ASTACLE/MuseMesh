@@ -4,6 +4,13 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.2.1 — 2026-12-14
+
+- 修 Windows CI 红：v0.2.0 新增测试在 Windows 上断言
+  `identity.enc` 权限 0600，但 Windows 无 Unix 权限位
+  （Stat 报 0666）；按既有测试口径只在非 Windows 断言。
+  纯测试修复，节点行为不变。
+
 ## v0.2.0 — 2026-12-14
 
 - 接入根治（pairing 协议 v2，与 v1 不兼容，升中间位）：新增

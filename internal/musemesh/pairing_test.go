@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -399,12 +400,16 @@ func TestNodeKeyPersistsAcrossRestart(t *testing.T) {
 	if string(k1.PublicKey().Bytes()) != string(k2.PublicKey().Bytes()) {
 		t.Fatal("node key must be reused across restarts")
 	}
-	info, err := os.Stat(filepath.Join(home, "identity.enc"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("identity.enc mode %o want 600", info.Mode().Perm())
+	// Unix perm bits do not exist on Windows (Stat reports 0666);
+	// the node tool runs on Linux cloud VMs, so assert 0600 there.
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(home, "identity.enc"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("identity.enc mode %o want 600", info.Mode().Perm())
+		}
 	}
 }
 
