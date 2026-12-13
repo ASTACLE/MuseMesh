@@ -16,16 +16,21 @@ import (
 // Identity is the node's long-lived credential material. It is only
 // ever stored encrypted (see IdentityStore) and never logged.
 //
-// AccessKey is the MuseBridge account access key the user pastes into
-// the official secure dialog after approving the knock; MuseBridge's
-// pairing exchange deliberately returns no credential, so this key
-// arrives out-of-band and is the node's long-term identity toward MB.
-// LinkSecret is the mesh network secret, likewise delivered through
-// secure input. Either may be empty before onboarding completes.
+// AccessKey is the MuseBridge account access key and LinkSecret the
+// mesh network secret. In pairing v2 both arrive inside the bundle
+// sealed to the node key (pairing.go) after the user approves in MB;
+// the legacy v1 path delivers them through secure input (set-key).
+// Either may be empty before onboarding completes.
 type Identity struct {
-	AccessKey      string    `json:"access_key,omitempty"`
-	LinkSecret     string    `json:"link_secret,omitempty"`
+	AccessKey  string `json:"access_key,omitempty"`
+	LinkSecret string `json:"link_secret,omitempty"`
+	// NodePrivateKey is the base64 X25519 private key for pairing
+	// v2 (pairing.go). Generated locally on first knock, reused
+	// across restarts so MB can re-seal the bundle to the same
+	// public key. It never leaves this machine.
+	NodePrivateKey string    `json:"node_private_key,omitempty"`
 	AccountID      string    `json:"account_id,omitempty"`
+	AccountName    string    `json:"account_name,omitempty"`
 	Gateway        string    `json:"gateway,omitempty"`
 	ApprovedAt     time.Time `json:"approved_at,omitempty"`
 	NetworkEnabled bool      `json:"network_enabled,omitempty"`

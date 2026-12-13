@@ -44,6 +44,10 @@ type NetworkConfig struct {
 type Config struct {
 	NodeName string `json:"node_name"`
 	Device   string `json:"device"`
+	Avatar   string `json:"avatar,omitempty"` // optional avatar image/data shown on the MB node card at knock time
+	// KnockURL is the public https knock relay base for pairing v2
+	// (POST {knock_url}/api/v2/pairing/exchange). Empty = DefaultKnockURL.
+	KnockURL string `json:"knock_url,omitempty"`
 	MBURL    string `json:"mb_url"` // gateway base URL the node talks to (usually the local forward)
 	Listen   string `json:"listen"` // local loopback API for the Muse process
 	WatchDir string `json:"watch_dir"`
@@ -65,6 +69,7 @@ type Config struct {
 // local EasyTier forward; it can be overridden for direct/LAN setups.
 func DefaultConfig() Config {
 	return Config{
+		KnockURL:     DefaultKnockURL,
 		MBURL:        "http://127.0.0.1:18080",
 		Listen:       "127.0.0.1:18081",
 		HeartbeatSec: 60,
@@ -122,7 +127,30 @@ func SaveConfig(home string, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(configPath(home), append(data, '\n'), 0o600)
+	// Atomic replace: onboard writes config while a daemon may be
+	// reading it; a crash must not leave a truncated file.
+	tmp, err := os.CreateTemp(home, ".config-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, configPath(home))
 }
 
 // Validate reports configuration problems that would make the node
@@ -148,20 +176,47 @@ func (c Config) Validate() error {
 	if c.SentinelSec < 2 {
 		return fmt.Errorf("sentinel_sec %d too small (min 2)", c.SentinelSec)
 	}
-	if c.Network.Enabled {
-		n := c.Network
-		if strings.TrimSpace(n.NetworkName) == "" {
-			return errors.New("network.network_name is empty")
+	if strings.TrimSpace(c.KnockURL) != "" {
+		if err := validateHTTPSOrLoopback(c.KnockURL, "knock_url"); err != nil {
+			return err
 		}
-		if len(n.Peers) == 0 {
-			return errors.New("network.peers is empty: need at least one initial node URI")
-		}
-		if strings.TrimSpace(n.MBVirtualIP) == "" {
-			return errors.New("network.mb_virtual_ip is empty")
-		}
-		if n.ForwardPort <= 0 || n.MBPort <= 0 {
-			return errors.New("network forward/mb port must be positive")
+	}
+	// An enabled-but-incomplete network (pre-onboard: peers/virtual_ip
+	// arrive with the v2 bundle) is NOT a config error: the daemon,
+	// /status and the auto-update loop must run before onboarding so
+	// a stuck node can still update itself and report honestly.
+	// NetworkProblem() names what is missing; the daemon refuses to
+	// start the network child until it is empty.
+	for _, port := range []int{c.Network.ForwardPort, c.Network.MBPort, c.Network.RPCPort} {
+		if port < 0 || port > 65535 {
+			return fmt.Errorf("network port %d out of range", port)
 		}
 	}
 	return nil
 }
+
+// NetworkProblem returns "" when the network assignment is complete
+// enough to start EasyTier, else a human-readable reason. It is
+// reported in /status, never silently papered over.
+func (c Config) NetworkProblem() string {
+	n := c.Network
+	if !n.Enabled {
+		return "network disabled in config"
+	}
+	switch {
+	case strings.TrimSpace(n.NetworkName) == "":
+		return "network.network_name is empty (awaiting onboarding bundle or manual config)"
+	case len(n.Peers) == 0:
+		return "network.peers is empty (awaiting onboarding bundle or manual config)"
+	case strings.TrimSpace(n.VirtualIP) == "":
+		return "network.virtual_ip is empty (awaiting onboarding bundle or manual config)"
+	case strings.TrimSpace(n.MBVirtualIP) == "":
+		return "network.mb_virtual_ip is empty (awaiting onboarding bundle or manual config)"
+	case n.ForwardPort <= 0 || n.MBPort <= 0:
+		return "network forward/mb port must be positive"
+	}
+	return ""
+}
+
+// NetworkReady reports whether EasyTier can be started.
+func (c Config) NetworkReady() bool { return c.NetworkProblem() == "" }

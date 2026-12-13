@@ -81,14 +81,24 @@ func TestConfigDefaultsValidateAndRoundTrip(t *testing.T) {
 	}
 	cfg.NodeName = "node-a"
 	cfg.Network.Enabled = true
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("enabled network without peers/name must not validate")
+	// Pre-onboard incomplete network must still validate (daemon,
+	// status and auto-update run before the bundle arrives), but
+	// NetworkProblem must name what is missing.
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("pre-onboard incomplete network must validate: %v", err)
+	}
+	if cfg.NetworkReady() || cfg.NetworkProblem() == "" {
+		t.Fatal("incomplete network must report a problem")
 	}
 	cfg.Network.NetworkName = "Link"
 	cfg.Network.Peers = []string{"tcp://example.invalid:443"}
 	cfg.Network.MBVirtualIP = "10.0.0.1"
+	cfg.Network.VirtualIP = "10.0.0.21/24"
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
+	}
+	if !cfg.NetworkReady() {
+		t.Fatalf("complete network must be ready: %s", cfg.NetworkProblem())
 	}
 	if err := SaveConfig(home, cfg); err != nil {
 		t.Fatal(err)

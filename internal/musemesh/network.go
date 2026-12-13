@@ -98,6 +98,10 @@ func (m *NetworkManager) Start(ctx context.Context) error {
 	if m.runningLocked() {
 		return nil
 	}
+	if problem := (Config{Network: m.cfg}).NetworkProblem(); problem != "" {
+		m.lastErr = problem
+		return fmt.Errorf("network not ready: %s", problem)
+	}
 	secret := ""
 	if m.secret != nil {
 		secret = m.secret()
@@ -164,17 +168,27 @@ func (m *NetworkManager) Stop() {
 // means the core process is alive; reachability of MuseBridge is
 // proven separately by the daemon's health checks — never conflated.
 type NetworkStatus struct {
-	Enabled bool      `json:"enabled"`
-	Running bool      `json:"running"`
-	Since   time.Time `json:"since,omitempty"`
-	LastErr string    `json:"last_err,omitempty"`
-	Args    []string  `json:"args,omitempty"`
+	Enabled     bool      `json:"enabled"`
+	Ready       bool      `json:"ready"` // assignment complete enough to start
+	Problem     string    `json:"problem,omitempty"`
+	Running     bool      `json:"running"`
+	Since       time.Time `json:"since,omitempty"`
+	LastErr     string    `json:"last_err,omitempty"`
+	NetworkName string    `json:"network_name,omitempty"`
+	VirtualIP   string    `json:"virtual_ip,omitempty"`
+	Peers       []string  `json:"peers,omitempty"`
+	Args        []string  `json:"args,omitempty"`
 }
 
 func (m *NetworkManager) Status() NetworkStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st := NetworkStatus{Enabled: m.cfg.Enabled, LastErr: m.lastErr}
+	problem := Config{Network: m.cfg}.NetworkProblem()
+	st := NetworkStatus{
+		Enabled: m.cfg.Enabled, Ready: problem == "", Problem: problem,
+		LastErr: m.lastErr, NetworkName: m.cfg.NetworkName,
+		VirtualIP: m.cfg.VirtualIP, Peers: m.cfg.Peers,
+	}
 	if m.runningLocked() {
 		st.Running = true
 		st.Since = m.started

@@ -10,9 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,22 +68,7 @@ func VerifyManifest(m UpdateManifest, pubKeyB64 string) error {
 // this keeps a manifest from silently downgrading the download
 // channel to plaintext on the open network.
 func validateUpdateURL(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("bad update url %q", raw)
-	}
-	if u.Scheme == "https" {
-		return nil
-	}
-	if u.Scheme == "http" {
-		if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() {
-			return nil
-		}
-		if u.Hostname() == "localhost" {
-			return nil
-		}
-	}
-	return fmt.Errorf("update url must be https (http only on loopback): %q", raw)
+	return validateHTTPSOrLoopback(raw, "update url")
 }
 
 // probeNewBinary runs the downloaded binary's `version` command
@@ -237,6 +220,16 @@ func RollbackUpdate(exePath string) error {
 // CheckUpdate fetches and verifies the manifest; returns it only when
 // it names a different version than the running one.
 func (d *Daemon) CheckUpdate(ctx context.Context) (*UpdateManifest, error) {
+	return CheckUpdate(ctx, d.home, d.cfg)
+}
+
+// CheckUpdate is the standalone form: it deliberately does not need
+// a valid daemon config, an identity, or a working network, so a
+// not-yet-onboarded node (no link secret, no peers yet) can still
+// check for and receive updates. Update availability must never
+// depend on onboarding state.
+func CheckUpdate(ctx context.Context, home string, cfg Config) (*UpdateManifest, error) {
+	d := &Daemon{home: home, cfg: cfg}
 	if strings.TrimSpace(d.cfg.UpdateManifestURL) == "" {
 		return nil, nil
 	}

@@ -3,3 +3,5 @@
 *.old
 dist/
 test.log
+__pycache__/
+*.pyc

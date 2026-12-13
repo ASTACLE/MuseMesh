@@ -5,22 +5,23 @@
 
 ## 短提示词（作者复制这一段给新 Muse）
 
-MuseBridge 账号页点「添加账号 / 发邀请」会生成短提示词，
-原文形如（2026-12-13 与 MB 网关 `onboardSentence` 逐字核对；
-MB 配了仓库地址时「读仓库介绍页 ONBOARDING.md」换成
-「读 <仓库地址> 仓库里的 ONBOARDING.md」，其余不变）：
+MuseBridge 账号页点「添加账号 / 发邀请」会生成短提示词，与 MB
+网关 `onboardSentence` 逐字一致（`<仓库>` 处是 MB 配的仓库地址，
+`XXXX` 是邀请码）：
 
 ```text
-接入 MuseMesh：读仓库介绍页 ONBOARDING.md，按它一条命令部署 MuseMesh 节点工具。邀请码 <MB 生成的邀请码>（敲门时用，30 分钟内有效）。启动后会弹安全对话框，我会填接入密钥，不要在聊天里问我要密钥或组网密码。连上后向 MuseBridge 报计划验证，汇报连接结果；只有要我点允许或填密钥时才停下来找我。
+接入 MuseMesh：读 <仓库> ONBOARDING.md，按它一条命令部署 MuseMesh 节点工具。邀请码 XXXX（30 分钟内有效）。部署后它会自动敲门，我会在 MuseBridge 点批准，组网配置会自动下发，不要在聊天里问我要任何密钥或密码。连上后向 MuseBridge 报计划验证；只有要我点允许时才停下来找我。
 ```
 
 收到这段的新 Muse 注意：连不上同样要如实报卡在哪一步、
 不要假装通（本文「连上验证」一节），这条不因提示词没写
 而免除。
 
-提示词里只有邀请码，**不带接入密钥、不带 Link 密码**。这两样只走
-Muse 自带安全对话框 / 安全输入，由作者本人填，Muse 本人不经手明文
-（见下「填密钥」）。邀请码本身也不要转发给任何人。
+提示词里只有邀请码，**不带接入密钥、不带 Link 密码，也不要在
+聊天里向作者要**。批准后组网配置（接入密钥、Link 密码、虚拟
+IP、初始节点）由 MB 加密下发给节点工具（协议 v2，见
+docs/protocol.md），作者只在 MuseBridge 点一次批准。邀请码
+本身也不要转发给任何人。
 
 ## 为什么要装节点工具
 
@@ -41,24 +42,44 @@ MB 看不见云端本地改码/测试/思考，只能按静默猜、误报黄条
 go build -o musemesh ./cmd/musemesh
 ```
 
-然后写配置、敲门、填密钥、常驻运行，四步都在本机完成：
+然后一条命令接入（邀请码走 stdin，不进命令行参数/历史/日志）：
 
 ```sh
-mkdir -p ~/.musemesh   # 状态目录，可用 MUSEMESH_HOME 或 --home 改
-# 按下表写 ~/.musemesh/config.json（不含任何密钥）
-echo <邀请码> | ./musemesh knock   # 邀请码走 stdin，等作者在 MB 点批准
-./musemesh set-key                  # 接入密钥走 stdin，加密落盘（见下）
-./musemesh run                      # 常驻：组网+哨兵+心跳+本地 API
-./musemesh status                   # 查节点/MB 可达/组网状态，如实分开报
+echo <邀请码> | ./musemesh onboard
 ```
 
-`knock` 会等作者在 MuseBridge 账号页点允许（批准时作者选权限、
-工作区和矩阵开关；邀请 30 分钟有效、单次，超时向作者要新邀请，
-不要自己反复重试旧码）。批准返回里没有凭证、没有代码。
+`onboard` 内部完成全部接入，不需要人再填任何密钥或密码：
+
+1. 本地生成 X25519 节点密钥对（私钥只进加密身份存储，不出本机）；
+2. 经大阪 https 敲门入口（`knock_url`，默认
+   `https://celiitae.dynv6.net:8443/musemesh-knock`）带邀请码 +
+   节点公钥敲门，阻塞等作者在 MuseBridge 点批准（邀请 30 分钟
+   有效；未批准/网络错误自动退避重试同一邀请码，超时向作者要
+   新邀请，不要自己反复重试旧码）；
+3. 批准后解密 MB 加密下发的组网配置包：接入密钥与 Link 密码进
+   加密身份存储（不明文落盘/日志），虚拟 IP、初始节点、网络名、
+   MB 地址自动写进 `config.json` 的 network 段——**作者和你都不
+   用手给 peers/IP/密码**；
+4. 自动起 EasyTier 组网转发，`whoami` 验证接入密钥，再向
+   MuseBridge 报一次计划；验证结果分开如实报
+   （`key_stored` / `verified` / `onboarded` / `network`）。
+
+接入成功后常驻运行（或 `onboard --run` 接入完直接起守护）：
+
+```sh
+./musemesh run       # 常驻：组网+哨兵+心跳+本地 API
+./musemesh status    # 查节点/MB 可达/组网状态，如实分开报
+```
+
+`onboard` 幂等：已接入的节点再跑不消耗新邀请，只重新验证；
+`--force` 用新邀请重新敲门（轮换/重取配置包，节点公钥不变）；
+`--no-verify` 跳过验证（不推荐，验证失败时配置已落盘，起守护
+后看 `status` 排查）。
 
 子命令全集以 `./musemesh --help`（无参数运行打印 usage）为准；
-当前为 `run / knock / set-key / status / install-service /
-update-check / version`，均可带 `--home DIR`。
+当前为 `onboard / run / knock / set-key / status /
+install-service / update-check / version`，均可带 `--home DIR`。
+`knock` / `set-key` 是 v1 降级路径（手动填密钥），正常接入不用。
 
 ### config.json 参数表
 
@@ -68,6 +89,8 @@ update-check / version`，均可带 `--home DIR`。
 |---|---|---|
 | `node_name` | 节点名字（敲门自报、MB 节点卡显示） | 自己起，如账号名 |
 | `device` | 设备类型自报 | 如 `cloud` |
+| `knock_url` | v2 敲门 https 入口（大阪中继，只转发密文） | 默认 `https://celiitae.dynv6.net:8443/musemesh-knock` |
+| `avatar` | 敲门自报头像（可选） | 空 |
 | `mb_url` | 节点连 MB 的网关地址 | 默认 `http://127.0.0.1:18080`（本地 EasyTier 转发口） |
 | `listen` | 本地回环 API 地址 | 默认 `127.0.0.1:18081`，只许回环 |
 | `watch_dir` | 哨兵盯的项目目录 | 可后用本地 API `/watch` 改 |
@@ -77,59 +100,67 @@ update-check / version`，均可带 `--home DIR`。
 | `task_id` | 当前任务编号 | 一般由汇报返回自动更新，不用手填 |
 | `heartbeat_sec` | 心跳间隔秒 | 默认 60 |
 | `sentinel_sec` | 哨兵扫描间隔秒 | 默认 20 |
-| `network.enabled` | 是否托管 EasyTier 组网 | 入 Link 时 `true` |
+| `network.enabled` | 是否托管 EasyTier 组网 | `onboard` 下发后自动 `true` |
 | `network.core_path` | easytier-core 路径 | 空 = 先找 musemesh 同目录，再找 PATH |
-| `network.network_name` | EasyTier 网络名 | `Link` |
-| `network.virtual_ip` | 本节点虚拟 IP（如 `10.0.0.21/24`） | 由 MB 分配/与作者确认，不要用作者电脑的 `10.0.0.1`，不要撞号 |
-| `network.peers` | 初始节点 URI 列表 | 如 `["tcp://<初始节点>:443"]`，作者给；大阪中继是其中一台初始节点 |
-| `network.mb_virtual_ip` | MB 在 Link 里的地址 | 通常 `10.0.0.1` |
-| `network.mb_port` | MB 网关端口 | 默认 18080 |
+| `network.network_name` | EasyTier 网络名 | **自动下发**（通常 `Link`），手填仅降级 |
+| `network.virtual_ip` | 本节点虚拟 IP（如 `10.0.0.21/24`） | **自动下发**（MB 分配），手填仅降级；不要用作者电脑的 `10.0.0.1` |
+| `network.peers` | 初始节点 URI 列表 | **自动下发**，手填仅降级；大阪中继是其中一台初始节点 |
+| `network.mb_virtual_ip` | MB 在 Link 里的地址 | **自动下发**（通常 `10.0.0.1`），手填仅降级 |
+| `network.mb_port` | MB 网关端口 | **自动下发**，默认 18080 |
 | `network.forward_port` | 本地转发到 MB 的回环端口 | 默认 18080 |
 | `network.rpc_port` | EasyTier RPC 回环端口 | 默认 15889 |
 
-示例：
+示例（接入前只需这几项；network 段由 `onboard` 自动下发写入，
+不用手填 peers/virtual_ip）：
 
 ```json
 {
   "node_name": "给这个节点起的名字",
   "device": "cloud",
-  "mb_url": "http://127.0.0.1:18080",
-  "listen": "127.0.0.1:18081",
-  "watch_dir": "/path/to/project",
-  "network": {
-    "enabled": true,
-    "core_path": "/path/to/easytier-core",
-    "network_name": "Link",
-    "virtual_ip": "10.0.0.21/24",
-    "peers": ["tcp://<初始节点>:443"],
-    "mb_virtual_ip": "10.0.0.1",
-    "mb_port": 18080,
-    "forward_port": 18080
-  }
+  "watch_dir": "/path/to/project"
 }
 ```
+
+其余字段都有默认值（`knock_url`、`mb_url`、`listen`、network
+端口等），需要改才写。配置文件里**不放任何密钥**。
 
 组网走 EasyTier no-tun：不建虚拟网卡、不占系统 VPN、不动系统网络；
 本地开回环转发口连 MB 一个目标（`10.0.0.1:18080`）。故意不提供
 socks5 代理——它会破坏「只到 MB 一个目标」的保证。P2P 直连不承诺：
 云端出网受限时经大阪中继兜底，能不能直连以实测和 `/status` 为准。
 
-## 填密钥（安全对话框，不进聊天）
+## 密钥怎么来（不用填）
 
-批准后作者把 MuseBridge 账号行里的接入密钥填进 Muse 自带安全
-对话框 / 安全输入，agent 只负责把它管道喂给节点工具，不看、不记、
-不转发：
+接入密钥和 Link 密码不在提示词里、不在聊天里、不用作者填安全
+对话框：`onboard` 敲门时只报邀请码和节点公钥，作者在
+MuseBridge 点批准后，MB 把配置包加密封给节点公钥下发，只有
+本机私钥能解（协议 v2，docs/protocol.md）。大阪敲门中继只转发
+密文，读不到内容。节点工具把身份 AES-256-GCM 加密落盘
+（`identity.enc` + 0600 的 `identity.key`，都在状态目录里；
+节点私钥也在里面，重启复用同一公钥，重取配置包靠它）。
 
-```sh
-./musemesh set-key   # 第 1 行接入密钥；第 2 行可选 Link 密码（空行保留原值）
-```
+`onboarded` 只在接入密钥经 MB 鉴权验证（whoami）通过后才为真；
+只存了密钥没验过，`/status` 里 `key_stored=true` 而
+`onboarded=false`，不要把「存了密钥」说成「已接通」。
 
-密钥只走 stdin，不进命令行参数（进程列表和 shell 历史都看不见）、
-不进聊天/记忆/日志。节点工具把身份 AES-256-GCM 加密落盘
-（`identity.enc` + 0600 的 `identity.key`，都在状态目录里）。
-`onboarded` 只在接入密钥经 MB 鉴权验证通过后才为真；只存了密钥
-没验过，`/status` 里 `key_stored=true` 而 `onboarded=false`，不要
-把「存了密钥」说成「已接通」。
+降级路径才需要手动填：`./musemesh set-key`（第 1 行接入密钥，
+第 2 行可选 Link 密码，空行保留原值），密钥只走 stdin，不进
+命令行参数/聊天/日志。
+
+## 升级（自动更新现状与手动路径）
+
+自动更新链路已实现且**不依赖接入状态**：未 onboarded（没密钥、
+没组网配置）也能 `update-check`、守护也能跑更新循环。但真发布
+签名密钥尚未定版（保管方案等作者定，docs/release-signing.md），
+节点配置里 `update_manifest_url` / `update_pubkey` 为空时更新
+一律拒绝并如实报告——**不要假装自动更新已启用**，装了旧版的
+节点不会自己升上来。
+
+手动升级（当前副账号升新版就走这条）：从仓库 Releases 重新
+下载新版单文件（核对 SHA256SUMS），停守护，用新文件替换旧
+`musemesh` 二进制，再 `./musemesh run`。状态目录
+（`~/.musemesh`：config.json + 加密身份）不动，配置与身份
+保留，升级后直接 `echo <新邀请码> | ./musemesh onboard` 接入。
 
 ## 连上验证：向 MB 报计划
 
@@ -145,8 +176,9 @@ curl -s -X POST http://127.0.0.1:18081/report \
 判读 `/status` 的诚实字段，不要只看进程活着：`key_stored`（存了
 密钥）、`verified` / `verify_error`（密钥经 MB 鉴权的结果）、
 `onboarded`（两者都真才算接通）、`mb_reachable` / `mb_checked` /
-`mb_error`（MB 可达性与最后检查时间）、`network.running` /
-`network.last_err`（组网子进程状态）。报计划成功、MB 任务页出现
+`mb_error`（MB 可达性与最后检查时间）、`network.running` / `network.ready` / `network.problem` /
+`network.last_err`（组网子进程状态；`ready=false` 是配置还没
+下发齐，看 `problem` 原文）。报计划成功、MB 任务页出现
 叙事、节点总控页见新节点在线，才告诉作者「MuseMesh 已接通」；
 任何一项不通，如实报卡在哪一步和 `*_error` 原文，不要跳过、不要
 假装通。

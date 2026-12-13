@@ -90,22 +90,27 @@ func (d *Daemon) Status() map[string]any {
 	netStatus := d.net.Status() // before d.mu: lock order is net -> daemon nowhere
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	id := d.identity.Load()
 	return map[string]any{
-		"node":            d.cfg.NodeName,
-		"key_stored":      d.identity.Load().Ready(),
-		"onboarded":       d.identity.Load().Ready() && d.verified,
-		"verified":        d.verified,
-		"verify_error":    d.verifyErr,
-		"mb_url":          d.cfg.MBURL,
-		"mb_reachable":    d.mbOK,
-		"mb_checked":      d.mbChecked,
-		"mb_error":        d.mbErr,
-		"network":         netStatus,
-		"watch_dir":       d.watchDir,
-		"task_id":         d.taskID,
-		"last_change":     d.lastChange,
-		"changes":         d.changes,
-		"watch_truncated": d.truncated,
+		"node":               d.cfg.NodeName,
+		"account_id":         id.AccountID,
+		"account_name":       id.AccountName,
+		"key_stored":         id.Ready(),
+		"link_secret_stored": id.LinkSecret != "",
+		"node_key_stored":    id.NodePrivateKey != "",
+		"onboarded":          id.Ready() && d.verified,
+		"verified":           d.verified,
+		"verify_error":       d.verifyErr,
+		"mb_url":             d.cfg.MBURL,
+		"mb_reachable":       d.mbOK,
+		"mb_checked":         d.mbChecked,
+		"mb_error":           d.mbErr,
+		"network":            netStatus,
+		"watch_dir":          d.watchDir,
+		"task_id":            d.taskID,
+		"last_change":        d.lastChange,
+		"changes":            d.changes,
+		"watch_truncated":    d.truncated,
 	}
 }
 
@@ -139,6 +144,10 @@ func (d *Daemon) checkMB(ctx context.Context) {
 func (d *Daemon) Run(ctx context.Context) error {
 	d.selfCheckAfterUpdate()
 	if d.cfg.Network.Enabled {
+		// Incomplete assignment (pre-onboard) must not stop the
+		// daemon: /status and auto-update have to work so a stuck
+		// node can report and update itself. Start() refuses with
+		// the honest reason, surfaced in network.last_err/problem.
 		if err := d.net.Start(ctx); err != nil {
 			d.log.Printf("musemesh: network not started: %v", err)
 		}

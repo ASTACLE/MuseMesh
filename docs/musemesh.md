@@ -27,16 +27,18 @@ go build -o musemesh ./cmd/musemesh
 
 | 命令 | 作用 |
 |---|---|
+| `musemesh onboard [--home DIR] [--force] [--no-verify] [--run]` | 一条命令接入（协议 v2）：邀请码从 stdin 读，本地生成 X25519 密钥对，经大阪 https 敲门等作者在 MB 批准，解密下发的组网配置包（密钥进加密身份、network 段自动写 config），自动起组网转发 + whoami 验证 + 报计划。幂等：已接入只重验证，`--force` 用新邀请重敲（公钥不变），`--run` 接入后直接起守护 |
 | `musemesh run [--home DIR]` | 常驻守护：组网托管 + 哨兵 + 心跳 + 本地回环 API |
-| `musemesh knock [--home DIR]` | 敲门：邀请码从 stdin 读（不进 argv/历史），等作者在 MB 点批准；批准结果（网关、组网开关）加密存入身份 |
-| `musemesh set-key [--home DIR]` | 从 stdin 读密钥存加密身份：第 1 行接入密钥，第 2 行可选 Link 密码（空行保留原值） |
-| `musemesh status [--home DIR]` | 打印本地守护 `/status`；守护没起时如实报错，不编状态 |
+| `musemesh knock [--home DIR]` | v1 降级敲门：邀请码从 stdin 读，等作者在 MB 点批准；批准不回凭证 |
+| `musemesh set-key [--home DIR]` | v1 降级：从 stdin 读密钥存加密身份：第 1 行接入密钥，第 2 行可选 Link 密码（空行保留原值） |
+| `musemesh status [--home DIR]` | 打印本地守护 `/status`；守护没起时报磁盘上的诚实状态（`daemon_reachable=false`、`verified=false` 未检查），不编 liveness |
+| `musemesh update-check [--home DIR]` | 只报告有没有验签通过的新版，不自行替换；未接入状态也能跑 |
 | `musemesh version` | 打印版本 |
 
 状态目录默认 `~/.musemesh`，`MUSEMESH_HOME` 环境变量或 `--home`
-可改。接入顺序：写 `config.json` → `knock` → 作者在 MB 批准并在
-安全对话框填密钥 → `set-key` → `run` → `status` + 报计划验证
-（细节见 ONBOARDING）。
+可改。接入顺序：`echo <邀请码> | musemesh onboard`（作者在 MB
+点批准，配置加密下发）→ `run` → `status`（细节见 ONBOARDING）。
+旧的 `knock` + 安全对话框填密钥 + `set-key` 是 v1 降级路径。
 
 ## 配置
 
@@ -81,10 +83,11 @@ go build -o musemesh ./cmd/musemesh
 - `network.core_path`：easytier-core 路径；空 = 先找 musemesh
   同目录，再找 PATH。内嵌释放的打包方式以当前发布为准。
 - `network.network_name`：EasyTier 网络名，`Link`。
-- `network.virtual_ip`：本节点虚拟 IP，由 MB 分配/与作者确认，
-  不要用作者电脑的 `10.0.0.1`，多节点不要撞号。
-- `network.peers`：初始节点 URI 列表，作者给；大阪中继是其中
-  一台初始节点（云端出网只放行 443 时经它加入）。
+- `knock_url`：v2 敲门 https 入口，默认大阪中继
+  `https://celiitae.dynv6.net:8443/musemesh-knock`（只转发密文）。
+- `network.virtual_ip` / `network.peers` / `network.network_name`
+  / `network.mb_virtual_ip` / `network.mb_port`：**`onboard`
+  自动下发写入**，手填仅降级；不要用作者电脑的 `10.0.0.1`。
 - `network.mb_virtual_ip` / `mb_port`：MB 在 Link 里的地址与
   网关端口，通常 `10.0.0.1:18080`。
 - `network.forward_port`：本地回环转发到 MB 的端口，默认 18080，
@@ -155,9 +158,10 @@ P2P 直连不承诺：打不通经大阪中继兜底，直连/中继以实测为
   与明文落盘；防不住已拿到同一 OS 用户的人——真正的吊销开关在
   MB 账号页。密钥文件丢失 = 身份不可恢复，走重新邀请，不做
   找回后门。
-- **密钥不进聊天**：接入密钥、Link 密码只走安全对话框/stdin，
-  不进 argv、shell 历史、日志、仓库、记忆。邀请码 30 分钟、
-  单次；新节点必须作者在 MB 手动点批准才入网。
+- **密钥不进聊天**：接入密钥、Link 密码经 v2 加密下发（封给
+  节点本地生成的 X25519 公钥，邀请码绑进派生）或 v1 安全
+  对话框/stdin，不进 argv、shell 历史、日志、仓库、记忆。
+  邀请码 30 分钟、单次；新节点必须作者在 MB 手动点批准才入网。
 - **一工具一身份**：绑定一个账号与工作区权限，身份之间不能
   互冒；吊销单节点不影响其他节点。
 - **最小权限**：节点工具只做组网、哨兵、汇报、文件、远程
@@ -209,11 +213,12 @@ musemesh status            # 或 curl -s http://127.0.0.1:18081/status
 | 字段 | 判读 |
 |---|---|
 | 守护连不上（`status` 直接报错） | `run` 没起或 `listen` 被占；先拉起守护，看自恢复两层哪层没装上 |
-| `key_stored=false` | 还没 `set-key`，或状态目录不对（查 `--home` / `MUSEMESH_HOME`） |
+| `key_stored=false` | 还没 `onboard`（或 v1 `set-key`），或状态目录不对（查 `--home` / `MUSEMESH_HOME`） |
 | `key_stored=true` 但 `verified=false` | 存了密钥但 MB 鉴权没过，看 `verify_error` 原文；密钥可能已吊销/轮换，走重新邀请 |
 | `onboarded=false` | 上两项任一为假就不是真接通，不要对外报「已接通」 |
 | `mb_reachable=false` | 看 `mb_error` 与 `mb_checked`（最后检查时间）；先查组网，再查 MB 本身是否在跑 |
-| `network.running=false` / `network.last_err` 非空 | EasyTier 子进程没起或掉了：查 `core_path`、虚拟 IP 撞号、`peers` 初始节点可达性、Link 密码是否已 `set-key` 第 2 行 |
+| `network.ready=false` | 组网配置还没下发齐，看 `network.problem` 原文；先跑 `onboard` |
+| `network.running=false` / `network.last_err` 非空 | EasyTier 子进程没起或掉了：查 `core_path`、虚拟 IP 撞号、`peers` 初始节点可达性、`link_secret_stored` |
 | `watch_dir` 空 / `changes` 不动 | 没声明哨兵目录（`POST /watch`）或目录无真改动；静止不报是设计如此，不是故障 |
 | `watch_truncated=true` | 盯的目录过大被截断，缩小到项目目录、排除构建产物 |
 

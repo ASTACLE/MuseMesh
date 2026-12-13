@@ -4,6 +4,28 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.2.0 — 2026-12-14
+
+- 接入根治（pairing 协议 v2，与 v1 不兼容，升中间位）：新增
+  `musemesh onboard` 一条命令接入——本地生成 X25519 节点
+  密钥对（私钥只进加密身份存储），经大阪 https 敲门入口
+  （`knock_url`，默认 `https://celiitae.dynv6.net:8443/musemesh-knock`，
+  中继在 tools/knock-relay，只转发密文）带邀请码+公钥敲门
+  等作者在 MuseBridge 批准，解密 MB 加密下发的组网配置包
+  （ECDH+HKDF-SHA256+AES-256-GCM，salt/AAD 绑规范化邀请码
+  与节点公钥）：接入密钥/Link 密码进加密身份存储，虚拟 IP
+  （CIDR 形式）/初始节点/网络名/MB 地址自动写 config，
+  随后自动起组网转发、whoami 验证、报计划。不再需要安全
+  对话框填密钥，也不用手给 peers/IP/密码。未批准/网络错误
+  同码同公钥退避重试，错码/拒绝终态不落盘；`onboard` 幂等，
+  `--force` 重敲、`--no-verify` 跳验证、`--run` 接入后起守护。
+- 邀请码规范化与 MB `canonicalCode` 逐字节对齐（大写、去
+  空格/连字符）；16 位 hex 邀请码（MB v0.4.94 起）。
+- `knock`/`set-key` 保留为 v1 降级路径。ONBOARDING 短提示词
+  换 v2 版，与 MB 网关逐字一致。
+- 本地端到端联调（真 MB 网关+真节点二进制）全通：敲门→
+  批准→解密落盘→config 自动写入→whoami+报计划。
+
 ## v0.1.2 — 2026-12-13
 
 - MuseMesh 第四段独立复验返工：自动更新冷却区分失败类别——

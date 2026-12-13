@@ -1,9 +1,12 @@
-# MuseMesh ↔ MuseBridge 协议 v1
+# MuseMesh ↔ MuseBridge 协议 v2
 
 节点工具（本仓）与 MuseBridge 网关之间的 HTTP 接口。协议版本
-**v1**，路径前缀 `/api/v1/`。本仓客户端实现：
-`internal/musemesh/mbclient.go`；MB 侧实现：MuseBridge 仓库
-`internal/gateway/`（mesh.go、nodes.go、pairing.go）。
+**v2**：敲门/接入走 `/api/v2/pairing/exchange`（经大阪 https
+敲门中继转发），其余接口仍在 `/api/v1/`（形状未变）。本仓
+客户端实现：`internal/musemesh/pairing.go`（v2 敲门/解密）+
+`internal/musemesh/mbclient.go`（v1 接口）；MB 侧实现：
+MuseBridge 仓库 `internal/gateway/`（mesh.go、nodes.go、
+pairing.go）。
 
 ## 同步规则
 
@@ -13,16 +16,90 @@
 - 节点工具版本（本仓 version.txt）与 MB 版本互不跟随，
   兼容性只看协议版本。
 
-## 接口清单（v1）
+## 接入 v2（敲门 + 加密下发组网配置）
+
+根治旧流程的两个卡点：新节点没有 Link 密码起不了组网、安全
+对话框喂不了密钥。v2 让节点自己生成密钥对，批准后 MB 把全部
+配置加密下发，作者只在 MB 点一次批准。
+
+敲门（无鉴权，经大阪 https 中继 `knock_url` 转发，默认
+`https://celiitae.dynv6.net:8443/musemesh-knock`，节点配置
+`knock_url` 可改；中继只透传，读不到下发内容）：
+
+- `POST {knock_url}/api/v2/pairing/exchange`
+  请求 `{code, name, avatar, device, node_pubkey, protocol: 2}`：
+  `code` 为规范化邀请码（转大写、去空格/连字符，与 MB
+  `canonicalCode` 逐字节一致，节点发送前已规范化），
+  `node_pubkey` 为节点本地生成的 X25519 公钥 base64（标准编码）。
+  节点私钥只进本机加密身份存储，重启复用同一公钥（配置包
+  重取靠它），永不出本机。
+- 服务端阻塞等作者在 MB 批准（邀请 30 分钟有效）。未批准回
+  `408`，节点同码同公钥退避重试；网络错误/`429`/`5xx` 同样
+  退避重试，总时限覆盖 30 分钟邀请期。错码/过期/拒绝回
+  `4xx`（非 408/429）为终态，节点停止重试且不落盘。
+- 批准响应 `{approved, ephemeral_pubkey, nonce, ciphertext}`
+  （后三者 base64 标准编码）。`approved=false` 时无密文，
+  节点不落盘。
+
+加密下发（sealed box 形状）：MB 每次下发新生成临时 X25519
+密钥对，`ECDH(MB 临时私钥, node_pubkey)` 得共享秘密；
+`HKDF-SHA256(ikm=共享秘密, salt=sha256(规范化邀请码字节),
+info="musemesh-pairing-v2", 32 字节)` 派生 AES-256-GCM 密钥；
+`AAD = sha256(规范化邀请码字节) || node_pubkey 字节`；nonce
+12 字节随机。节点用私钥 `ECDH(节点私钥, ephemeral_pubkey)`
+同法派生解密。篡改、错码、封给别的节点都解密失败，节点明确
+报错且不落盘。
+
+bundle 明文 `{access_key, account_id, account_name,
+link_network_name, link_secret, virtual_ip, peers,
+mb_virtual_ip, mb_port}`。`virtual_ip` 为 CIDR 形式
+（如 `10.0.0.21/24`，MB 从 10.0.0.21 起分配），节点原样写
+config 并传 EasyTier `--ipv4`。节点落盘口径：`access_key` 与
+`link_secret` 只进加密身份存储（不明文落盘/日志/status）；
+`virtual_ip` / `peers` / `link_network_name` / `mb_virtual_ip`
+/ `mb_port` 写 `config.json` network 段并置 `enabled=true`。
+随后节点自动起 EasyTier 转发、whoami 验证、报计划；`status`
+分开报 `key_stored` / `verified` / `onboarded` / `network`，
+存了密钥不等于接通。
+
+安全边界补充：邀请码绑进 salt 与 AAD，拿到密文没有邀请码和
+节点私钥解不开；中继被攻破只能看到邀请码与公钥（邀请码单次、
+30 分钟、批准仍需作者在 MB 点），伪造下发包会因 AAD/邀请码
+不符被节点拒绝。sealed box 本身不证明发送者身份（任何人都能
+封给一个公钥），本协议靠 https 敲门入口 + 邀请码绑定 + 作者
+批准三者补齐；MB 私钥签名下发是后续可选增强，未实现不假装。
+
+社区依据（2026-12-14 查，来源类型注明）：临时 X25519 +
+HKDF + AEAD 的 hybrid/sealed-box 构造是通行做法——libsodium
+sealed boxes 与 IETF HPKE（RFC 9180）即此形状，公开密码学
+指南亦以此为「加密给公钥」的标准配方（crypto 指南站，非
+官方文档）；设备本地生成密钥对、私钥不出设备、注册时只报
+公钥、服务端下发分配（IP/peers）是 Tailscale/WireGuard 节点
+注册的通行模式（社区解析文与官方架构说明一致）。本协议的
+差异点（邀请码进 salt/AAD）是为绑定单次邀请而加，已在上文
+写明口径，两边实现必须逐字节一致。
+
+### v1 兼容
+
+v1 敲门 `POST /api/v1/pairing/exchange`（直连 MB、批准不回
+凭证、密钥经安全对话框 `set-key` 手填、peers/IP 手填）保留
+为降级路径，节点命令 `knock` / `set-key` 不删。v1 的其余
+接口（whoami/report/heartbeat/node/mesh）v2 原样沿用，路径
+与形状不变。旧节点（v0.1.2 及以前）没有 v2 敲门，靠手动
+升级单文件（配置/身份保留）或将来自动更新升上来，见
+ONBOARDING「升级」。
+
+## 接口清单（v1，其余接口）
+
 
 无鉴权（敲门阶段）：
 
 - `GET /api/v1/health` → `{ok, version}`
 - `POST /api/v1/pairing/exchange` `{code,name,avatar,device}`
   阻塞等作者在 MB 批准，返回批准结果（网关地址、组网开关），
-  不含任何凭证。
+  不含任何凭证。（v1 降级路径；v2 见上）
 
-Bearer 接入密钥鉴权（密钥只经安全对话框进入节点工具加密身份）：
+Bearer 接入密钥鉴权（密钥经 v2 加密下发或 v1 安全对话框进入节点工具加密身份）：
 
 - `GET /api/v1/whoami` 验密钥真伪（`onboarded` 以此为准）
 - `POST /api/v1/report` 计划/叙事汇报（汇报闸门）
@@ -127,4 +204,4 @@ MB 在读 body 前按声明长度（未知长度按上限封顶）预留配额�
 429 表示请求在处理前被拒、未产生副作用，原样重发不会重复
 执行；文件上传重试时重新打开文件从头传。唯一不重试的是
 敲门（`pairing/exchange`，阻塞等批准、已有 408 重试语义），
-其 429 直接上抛并带 `RetryAfter`。无字段变化，协议仍为 v1。
+其 429 直接上抛并带 `RetryAfter`。无字段变化。（v2 敲门 429 退避重试，见上）

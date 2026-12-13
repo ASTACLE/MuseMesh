@@ -4,8 +4,11 @@
 //
 // Subcommands:
 //
+//	musemesh onboard             pairing v2 one-command onboarding: invite
+//	                             code from stdin, knock, decrypt bundle,
+//	                             store identity+network config, verify
 //	musemesh run                 run the node daemon (network+sentinel+local API)
-//	musemesh knock               pairing knock; invite code read from stdin
+//	musemesh knock               legacy v1 pairing knock; invite code from stdin
 //	musemesh set-key             read access key (and optional link secret)
 //	                             from stdin, store encrypted; never argv
 //	musemesh status              print local daemon /status, or offline state
@@ -39,6 +42,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "onboard":
+		err = cmdOnboard(os.Args[2:])
 	case "run":
 		err = cmdRun(os.Args[2:])
 	case "knock":
@@ -64,7 +69,9 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: musemesh <run|knock|set-key|status|install-service|update-check|version> [--home DIR]")
+	fmt.Fprintln(os.Stderr, "usage: musemesh <onboard|run|knock|set-key|status|install-service|update-check|version> [--home DIR]")
+	fmt.Fprintln(os.Stderr, "  onboard [--force] [--no-verify] [--run]   invite code from stdin; knock v2, decrypt bundle, store, verify")
+	fmt.Fprintln(os.Stderr, "  knock / set-key                           legacy v1 fallback, secrets from stdin")
 }
 
 func loadHome(args []string, extra func(fs *flag.FlagSet)) (string, musemesh.Config, *flag.FlagSet, error) {
@@ -82,6 +89,60 @@ func loadHome(args []string, extra func(fs *flag.FlagSet)) (string, musemesh.Con
 	}
 	cfg, err := musemesh.LoadConfig(home)
 	return home, cfg, fs, err
+}
+
+// cmdOnboard is the one-command v2 onboarding: invite code from
+// stdin (never argv, never logged), node keypair generated locally,
+// knock via the https relay, wait for approval in MuseBridge,
+// decrypt the sealed bundle, persist identity + network config,
+// then verify whoami + report a plan. Idempotent: an already
+// onboarded node re-verifies without consuming a new invite
+// (--force re-knocks). --run hands over to the daemon afterwards.
+func cmdOnboard(args []string) error {
+	var force, noVerify, runAfter bool
+	home, cfg, _, err := loadHome(args, func(fs *flag.FlagSet) {
+		fs.BoolVar(&force, "force", false, "re-knock even if already onboarded")
+		fs.BoolVar(&noVerify, "no-verify", false, "skip network/whoami/report verification")
+		fs.BoolVar(&runAfter, "run", false, "start the daemon after onboarding")
+	})
+	if err != nil {
+		return err
+	}
+	// Invite code via stdin, never argv. Empty stdin is fine when
+	// already onboarded (idempotent re-verify).
+	scanner := bufio.NewScanner(os.Stdin)
+	code := ""
+	if scanner.Scan() {
+		code = scanner.Text()
+	}
+	// Cover the full 30-minute invite window plus margin.
+	ctx, cancel := context.WithTimeout(context.Background(), 32*time.Minute)
+	defer cancel()
+	res, err := musemesh.Onboard(ctx, home, cfg, code, musemesh.OnboardOptions{
+		Force:      force,
+		SkipVerify: noVerify,
+		Logf:       func(format string, a ...any) { fmt.Printf(format+"\n", a...) },
+	})
+	if res.KeyStored {
+		fmt.Printf("musemesh: onboarded=%v key_stored=%v verified=%v account=%s virtual_ip=%s\n",
+			res.KeyStored && res.Verified, res.KeyStored, res.Verified, res.AccountID, res.VirtualIP)
+	}
+	if err != nil {
+		return err
+	}
+	if runAfter {
+		fmt.Println("musemesh: starting daemon (musemesh run)...")
+		d, derr := musemesh.NewDaemon(home, res.Config, log.Default())
+		if derr != nil {
+			return derr
+		}
+		rctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return d.Run(rctx)
+	}
+	fmt.Println("musemesh: next: musemesh run   (daemon: network+sentinel+heartbeat+local API)")
+	fmt.Println("musemesh: check: musemesh status")
+	return nil
 }
 
 func cmdRun(args []string) error {
@@ -178,14 +239,41 @@ func cmdSetKey(args []string) error {
 }
 
 func cmdStatus(args []string) error {
-	_, cfg, _, err := loadHome(args, nil)
+	home, cfg, _, err := loadHome(args, nil)
 	if err != nil {
 		return err
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get("http://" + cfg.Listen + "/status")
 	if err != nil {
-		return fmt.Errorf("daemon not reachable on %s: %w", cfg.Listen, err)
+		// Daemon not running: report the honest on-disk state
+		// (stored != verified; verified is unknown, reported
+		// false with the reason) instead of inventing liveness.
+		id, _ := musemesh.NewIdentityStore(home).Load()
+		out, _ := json.MarshalIndent(map[string]any{
+			"daemon_reachable":   false,
+			"node":               cfg.NodeName,
+			"account_id":         id.AccountID,
+			"account_name":       id.AccountName,
+			"key_stored":         id.AccessKey != "",
+			"link_secret_stored": id.LinkSecret != "",
+			"node_key_stored":    id.NodePrivateKey != "",
+			"verified":           false,
+			"verify_error":       "daemon not running; not checked",
+			"onboarded":          false,
+			"mb_url":             cfg.MBURL,
+			"network": map[string]any{
+				"enabled":      cfg.Network.Enabled,
+				"ready":        cfg.NetworkReady(),
+				"problem":      cfg.NetworkProblem(),
+				"running":      false,
+				"network_name": cfg.Network.NetworkName,
+				"virtual_ip":   cfg.Network.VirtualIP,
+				"peers":        cfg.Network.Peers,
+			},
+		}, "", "  ")
+		fmt.Println(string(out))
+		return nil
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(resp.Body)
@@ -229,17 +317,15 @@ func cmdUpdateCheck(args []string) error {
 	if err != nil {
 		return err
 	}
-	d, err := musemesh.NewDaemon(home, cfg, log.Default())
-	if err != nil {
-		return err
-	}
+	// Standalone check: must work before onboarding (no identity,
+	// no network assignment yet) so a stuck node can still update.
 	if cfg.UpdateManifestURL == "" || cfg.UpdatePubKey == "" {
 		fmt.Println("musemesh: auto-update not configured (update_manifest_url/update_pubkey empty): updates refused, current", musemesh.Version)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	m, err := d.CheckUpdate(ctx)
+	m, err := musemesh.CheckUpdate(ctx, home, cfg)
 	if err != nil {
 		return err
 	}

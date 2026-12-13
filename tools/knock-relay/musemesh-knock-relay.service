@@ -1,0 +1,24 @@
+[Unit]
+Description=MuseMesh knock relay (pairing exchange forwarder, no secrets)
+After=network.target
+
+[Service]
+Type=simple
+# Adjust the path to where knock_relay.py was installed.
+ExecStart=/usr/bin/python3 /opt/musemesh-knock-relay/knock_relay.py
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

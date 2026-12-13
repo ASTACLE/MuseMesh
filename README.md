@@ -24,8 +24,9 @@ MuseMesh 是多 Muse 矩阵互联的**节点工具**：每个 Muse 的云端
 
 新账号接入：MuseBridge 账号页点「添加账号 / 发邀请」生成短
 提示词，粘贴给新 Muse，它读本仓 [ONBOARDING.md](ONBOARDING.md)
-照做；作者在安全对话框填接入密钥、在 MB 点批准。密钥不进
-提示词、不进聊天。
+照做：一条命令 `echo <邀请码> | musemesh onboard`，节点本地
+生成密钥对、经大阪 https 敲门，作者在 MB 点批准后组网配置
+加密下发自动落盘组网。密钥不进提示词、不进聊天、不用人填。
 
 从源码构建（Go 版本见 `go.mod`，只依赖标准库）：
 
@@ -45,7 +46,8 @@ go build -trimpath -ldflags "-s -w -X github.com/ASTACLE/MuseMesh/internal/musem
 
 ## 与 MuseBridge 对接（协议）
 
-节点工具与 MB 网关之间走 HTTP 接口，协议版本 **v1**（路径前缀
+节点工具与 MB 网关之间走 HTTP 接口，协议版本 **v2**（敲门
+`/api/v2/pairing/exchange` 加密下发配置，其余接口沿用
 `/api/v1/`），形状与同步规则见 [docs/protocol.md](docs/protocol.md)。
 改协议必须两边同步：本仓改 `internal/musemesh/mbclient.go`，
 MuseBridge 改 `internal/gateway/` 对应接口，并在两边文档注明
@@ -57,7 +59,7 @@ MuseBridge 改 `internal/gateway/` 对应接口，并在两边文档注明
 - [docs/musemesh.md](docs/musemesh.md)：节点工具使用手册
 - [docs/cloud-agent-design.md](docs/cloud-agent-design.md)：设计定版
 - [docs/musemesh-research.md](docs/musemesh-research.md)：社区查证
-- [docs/protocol.md](docs/protocol.md)：与 MB 网关的协议 v1
+- [docs/protocol.md](docs/protocol.md)：与 MB 网关的协议 v2
 - [docs/release-signing.md](docs/release-signing.md)：自动更新清单格式与签名密钥保管
 
 ## 安全
