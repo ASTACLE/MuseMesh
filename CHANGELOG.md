@@ -4,6 +4,12 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## Unreleased
+
+- GitHub 自动镜像恢复（纯运维，不升版本号）：PC 裸仓库
+  post-receive 钩子只入队，交互会话 worker 每 5 分钟对账
+  推送 main+tags；本条同时作自动同步实测提交。
+
 ## v0.1.0 — 2026-12-13
 
 MuseMesh 从 MuseBridge 仓库拆为独立仓库、独立版本号管理
