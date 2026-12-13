@@ -317,3 +317,14 @@ show-environment` 或查 `/run/systemd/system`），探测不到走降级。
   可用、linger 能否开、cron 是否存在）：属本机实测事项，社区
   查证替代不了，须在目标环境实测后回填本文与 ONBOARDING。
 - LGPL-3.0 对内嵌分发的具体义务：未做法律核查，仅提示（1.1）。
+
+## 出网代理（2026-12-14 真接入实测后查证）
+
+- 官方 easytier-core 无出网代理客户端参数：`--socks5` 是让
+  本机程序进虚拟网的服务端，`--proxy-networks` 导出子网
+  （官方文档 easytier.cn 配置页 + 本地 core --help 实测）。
+- 社区 fork EasyTier-HTTP 加了 `--http-proxy`（env
+  ET_HTTP_PROXY）给企业内网用；不依赖 fork，避免锁死非官方
+  构建。
+- 落法：节点工具本体内置 CONNECT/SOCKS5 转发层，auto 探测
+  直连失败自动回退，见 ONBOARDING「出网代理环境」。

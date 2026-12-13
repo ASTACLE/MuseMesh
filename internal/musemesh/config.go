@@ -38,6 +38,16 @@ type NetworkConfig struct {
 	MBPort      int      `json:"mb_port"`       // MuseBridge gateway port
 	ForwardPort int      `json:"forward_port"`  // local loopback port forwarded to MB
 	RPCPort     int      `json:"rpc_port"`      // easytier rpc portal on loopback
+	// EgressMode: "" / "auto" (probe direct, fall back to proxy),
+	// "direct" (never proxy), "proxy" (always via egress proxy).
+	// For cloud computers whose raw TCP egress is blocked and only
+	// an HTTP CONNECT / SOCKS5 proxy lets traffic out.
+	EgressMode string `json:"egress_mode,omitempty"`
+	// EgressProxy is the proxy URL (http/https/socks5). Empty =
+	// HTTPS_PROXY/ALL_PROXY/HTTP_PROXY environment. Prefer env:
+	// credentials in config sit on disk (0600) and are redacted
+	// from every log/status surface either way.
+	EgressProxy string `json:"egress_proxy,omitempty"`
 }
 
 // Config is the node tool's on-disk configuration (no secrets).
@@ -187,6 +197,11 @@ func (c Config) Validate() error {
 	// a stuck node can still update itself and report honestly.
 	// NetworkProblem() names what is missing; the daemon refuses to
 	// start the network child until it is empty.
+	switch strings.ToLower(strings.TrimSpace(c.Network.EgressMode)) {
+	case "", "auto", "direct", "proxy":
+	default:
+		return fmt.Errorf("network.egress_mode %q invalid (auto|direct|proxy)", c.Network.EgressMode)
+	}
 	for _, port := range []int{c.Network.ForwardPort, c.Network.MBPort, c.Network.RPCPort} {
 		if port < 0 || port > 65535 {
 			return fmt.Errorf("network port %d out of range", port)

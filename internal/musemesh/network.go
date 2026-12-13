@@ -36,6 +36,7 @@ type NetworkManager struct {
 	Home   string // node state dir; embedded core extracts under Home/bin
 
 	mu      sync.Mutex
+	egress  *egressPlan // active outbound plan (forwarders live here)
 	cmd     *exec.Cmd
 	done    chan struct{} // closed when the core process exits
 	started time.Time
@@ -71,7 +72,9 @@ func (m *NetworkManager) ResolveCorePath() (string, error) {
 
 // Args builds the easytier-core argument list. Exported for tests and
 // for the status endpoint; contains no secret by construction.
-func (m *NetworkManager) Args() []string {
+func (m *NetworkManager) Args() []string { return m.argsWithPeers(m.cfg.Peers) }
+
+func (m *NetworkManager) argsWithPeers(peers []string) []string {
 	n := m.cfg
 	args := []string{
 		"--console-log-level", "warn",
@@ -85,7 +88,7 @@ func (m *NetworkManager) Args() []string {
 	if n.VirtualIP != "" {
 		args = append(args, "--ipv4", n.VirtualIP)
 	}
-	for _, peer := range n.Peers {
+	for _, peer := range peers {
 		args = append(args, "--peers", peer)
 	}
 	return args
@@ -113,15 +116,25 @@ func (m *NetworkManager) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, core, m.Args()...)
+	// Egress: direct if reachable, else embedded CONNECT/SOCKS5
+	// forwarding to the peers (cloud egress-proxy environments).
+	// Re-planned on every start, so daemon self-heal re-probes.
+	plan, err := planEgress(ctx, m.cfg)
+	if err != nil {
+		m.lastErr = err.Error()
+		return err
+	}
+	cmd := exec.CommandContext(ctx, core, m.argsWithPeers(plan.peers)...)
 	procwin.Hide(cmd) // no console flash if ever run on Windows
 	cmd.Env = append(os.Environ(), "ET_NETWORK_SECRET="+secret)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
+		plan.close()
 		m.lastErr = err.Error()
 		return fmt.Errorf("start easytier-core: %w", err)
 	}
+	m.egress = plan
 	m.cmd = cmd
 	m.done = make(chan struct{})
 	m.started = time.Now()
@@ -132,6 +145,10 @@ func (m *NetworkManager) Start(ctx context.Context) error {
 		close(done)
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if m.egress == plan {
+			plan.close()
+			m.egress = nil
+		}
 		if err != nil {
 			m.lastErr = err.Error()
 		}
@@ -160,6 +177,10 @@ func (m *NetworkManager) Stop() {
 	if m.runningLocked() {
 		_ = m.cmd.Process.Kill()
 	}
+	if m.egress != nil {
+		m.egress.close()
+		m.egress = nil
+	}
 	m.cmd = nil
 	m.done = nil
 }
@@ -178,6 +199,8 @@ type NetworkStatus struct {
 	VirtualIP   string    `json:"virtual_ip,omitempty"`
 	Peers       []string  `json:"peers,omitempty"`
 	Args        []string  `json:"args,omitempty"`
+	Egress      string    `json:"egress,omitempty"`       // direct | proxy (active plan)
+	EgressProxy string    `json:"egress_proxy,omitempty"` // redacted scheme://host
 }
 
 func (m *NetworkManager) Status() NetworkStatus {
@@ -192,7 +215,13 @@ func (m *NetworkManager) Status() NetworkStatus {
 	if m.runningLocked() {
 		st.Running = true
 		st.Since = m.started
-		st.Args = m.Args()
+		if m.egress != nil {
+			st.Args = m.argsWithPeers(m.egress.peers)
+			st.Egress = m.egress.mode
+			st.EgressProxy = m.egress.proxyLabel
+		} else {
+			st.Args = m.Args()
+		}
 	}
 	return st
 }

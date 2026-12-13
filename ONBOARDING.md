@@ -270,3 +270,28 @@ MB 只能看见过网关的动作；本地改代码、跑测试、派子代理�
 哨兵只读路径和修改时间、不读内容，只报真改动，任务结束自动停。
 不用哨兵也能干活，只是本地长活可能被误判静默（下次汇报清零）。
 机制全貌见 README「机制说明」一节。
+
+## 出网代理环境（裸 TCP 被拦时）
+
+有些云端电脑直连裸 TCP 出网会被拦截，只有经出网代理
+（HTTP CONNECT / SOCKS5）才能出去。官方 easytier-core 没有
+出网代理客户端参数（`--socks5` 是进虚拟网的服务端、
+`--proxy-networks` 是导出子网；社区 fork 的 `--http-proxy`
+不依赖），所以节点工具本体内置了转发层，**不需要手工写
+隧道脚本**：
+
+- 默认 `network.egress_mode: "auto"`：启动组网时先探直连
+  初始节点，通就直连；全不通且有代理可用时，自动起本地
+  回环转发，经代理 CONNECT 到初始节点。onboard 验证和守护
+  自恢复重启都走同一条路，每次启动重新探测。
+- 代理地址默认读标准环境变量 `HTTPS_PROXY` / `ALL_PROXY` /
+  `HTTP_PROXY`（云端运行时通常已注入）；也可写
+  `network.egress_proxy`（http/https/socks5 URL），但带凭据时
+  优先用环境变量。代理凭据不进日志和 status（只报
+  scheme://host）。
+- 降级说明：UDP 初始节点不能走 CONNECT，保持直连；接入
+  下发的初始节点是 TCP 的，不受影响。没有代理且直连被拦时
+  如实报错，不假装通。`egress_mode: "direct"` 可强制直连，
+  `"proxy"` 强制走代理（无代理配置时明确报错）。
+- `musemesh status` 的 network 段报 `egress: direct|proxy`，
+  一眼看出当前走的哪条路。

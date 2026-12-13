@@ -4,6 +4,20 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.3.0 — 2026-12-14
+
+- 出网代理进本体（真接入实测驱动）：云端裸 TCP 出网被拦时，
+  节点工具自动经 HTTP CONNECT / SOCKS5 代理转发到初始节点，
+  不再需要手工隧道脚本。官方 easytier-core 无出网代理客户端
+  参数（查证见 docs/musemesh-research.md），转发层内嵌
+  NetworkManager：`network.egress_mode` auto（默认，探直连
+  失败回退代理）/ direct / proxy，代理读
+  HTTPS_PROXY/ALL_PROXY/HTTP_PROXY 环境或
+  `network.egress_proxy`，凭据全程脱敏；UDP peer 保持直连
+  （降级明说）；status 报 egress 路径。onboard 与守护自恢复
+  每次启动重新探测。副账号升本版后可删手工 start-node.sh
+  与定时兜底。
+
 ## v0.2.1 — 2026-12-14
 
 - 修 Windows CI 红：v0.2.0 新增测试在 Windows 上断言
