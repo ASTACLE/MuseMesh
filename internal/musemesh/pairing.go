@@ -373,6 +373,9 @@ func Onboard(ctx context.Context, home string, cfg Config, code string, opts Onb
 		u.Port() == fmt.Sprint(oldForwardPort) {
 		cfg.MBURL = fmt.Sprintf("http://127.0.0.1:%d", cfg.Network.ForwardPort)
 	}
+	if err := EnsureShareDir(home, &cfg); err != nil {
+		opts.logf("musemesh: share_dir setup failed: %v", err)
+	}
 	if err := SaveConfig(home, cfg); err != nil {
 		return res, fmt.Errorf("identity stored but config save failed: %w", err)
 	}

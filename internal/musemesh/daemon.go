@@ -51,6 +51,9 @@ type Daemon struct {
 }
 
 func NewDaemon(home string, cfg Config, logger *log.Logger) (*Daemon, error) {
+	if err := EnsureShareDir(home, &cfg); err != nil {
+		logger.Printf("musemesh: share_dir setup failed: %v", err)
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}

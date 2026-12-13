@@ -4,6 +4,17 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.3.1 — 2026-12-14
+
+- 真机反馈修复：onboard/守护启动自动建默认共享目录
+  `<home>/share` 并写入配置（已有配置不覆盖），远程文件夹
+  不再报 share_dir not configured。
+- 独立复验三条中危修复：纯 UDP peers + auto 不再硬失败
+  （保持直连）；代理 scheme/端口在计划阶段校验、转发拨号
+  失败限频打脱敏日志（不再静默 EOF）；forwarder 关闭时断
+  已建立连接、重启不孤儿监听。真代理 smoke 改为验隧道
+  真保持打开。
+
 ## v0.3.0 — 2026-12-14
 
 - 出网代理进本体（真接入实测驱动）：云端裸 TCP 出网被拦时，

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -355,6 +356,69 @@ func TestEgressRealProxySmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial through forwarder: %v", err)
 	}
-	_ = c.Close()
+	defer func() { _ = c.Close() }()
+	// Dialing the loopback listener proves nothing; the tunnel is
+	// real only if the connection stays open (peer waits for the
+	// EasyTier handshake) instead of EOF from a failed CONNECT.
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Fatal("unexpected data from peer")
+	} else {
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("tunnel closed immediately (CONNECT failed?): %v", err)
+		}
+	}
 	t.Logf("egress smoke ok via %s", plan.proxyLabel)
+}
+
+func TestEgressAutoUDPOnlyStaysDirect(t *testing.T) {
+	// Regression: UDP-only peers + proxy env must not hard-fail.
+	cfg := NetworkConfig{Peers: []string{"udp://127.0.0.1:11010"}, EgressProxy: "http://127.0.0.1:3128"}
+	plan, err := planEgress(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.close()
+	if plan.mode != "direct" {
+		t.Fatalf("udp-only auto must stay direct, got %s", plan.mode)
+	}
+}
+
+func TestEgressBadProxyFailsAtPlan(t *testing.T) {
+	for _, proxy := range []string{"socks4://127.0.0.1:1080", "http://127.0.0.1"} {
+		cfg := NetworkConfig{Peers: []string{"tcp://127.0.0.1:443"}, EgressMode: "proxy", EgressProxy: proxy}
+		if _, err := planEgress(context.Background(), cfg); err == nil {
+			t.Fatalf("proxy %q must fail at plan time, not silently at dial", proxy)
+		}
+	}
+}
+
+func TestEgressCloseDropsEstablished(t *testing.T) {
+	peer := echoServer(t)
+	var target, auth string
+	proxy := fakeConnectProxy(t, &target, &auth)
+	cfg := NetworkConfig{Peers: []string{"tcp://" + peer}, EgressMode: "proxy", EgressProxy: "http://" + proxy}
+	plan, err := planEgress(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := strings.TrimPrefix(plan.peers[0], "tcp://")
+	c, err := net.DialTimeout("tcp", local, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := io.WriteString(c, "x"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1)
+	if _, err := io.ReadFull(c, buf); err != nil {
+		t.Fatal(err)
+	}
+	plan.close()
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(buf); err == nil {
+		t.Fatal("established connection must drop on plan close")
+	}
 }

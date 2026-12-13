@@ -62,7 +62,10 @@ type Config struct {
 	Listen   string `json:"listen"` // local loopback API for the Muse process
 	WatchDir string `json:"watch_dir"`
 	// ShareDir is the only directory remote-folder and file-receive
-	// jobs may touch. Empty = those jobs are refused on this node.
+	// jobs may touch. Empty at load = EnsureShareDir fills the
+	// default <home>/share (onboard/daemon start), so a freshly
+	// onboarded node can serve remote-folder immediately instead
+	// of failing with "share_dir not configured".
 	ShareDir string `json:"share_dir"`
 	// UpdateManifestURL, when set, is polled for a signed update
 	// manifest. UpdatePubKey is the base64 ed25519 public key that
@@ -235,3 +238,21 @@ func (c Config) NetworkProblem() string {
 
 // NetworkReady reports whether EasyTier can be started.
 func (c Config) NetworkReady() bool { return c.NetworkProblem() == "" }
+
+// EnsureShareDir guarantees cfg.ShareDir is set and exists. An
+// explicitly configured directory is kept (only created if missing);
+// an empty one defaults to <home>/share and is persisted so status
+// and later runs agree. Never overwrites an existing choice.
+func EnsureShareDir(home string, cfg *Config) error {
+	if strings.TrimSpace(cfg.ShareDir) == "" {
+		cfg.ShareDir = filepath.Join(home, "share")
+		if err := os.MkdirAll(cfg.ShareDir, 0o700); err != nil {
+			return fmt.Errorf("create default share_dir: %w", err)
+		}
+		return SaveConfig(home, *cfg)
+	}
+	if err := os.MkdirAll(cfg.ShareDir, 0o700); err != nil {
+		return fmt.Errorf("create share_dir: %w", err)
+	}
+	return nil
+}

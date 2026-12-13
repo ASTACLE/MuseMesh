@@ -134,6 +134,9 @@ func (m *NetworkManager) Start(ctx context.Context) error {
 		m.lastErr = err.Error()
 		return fmt.Errorf("start easytier-core: %w", err)
 	}
+	if m.egress != nil && m.egress != plan {
+		m.egress.close() // core-exit race: never orphan old forwarders
+	}
 	m.egress = plan
 	m.cmd = cmd
 	m.done = make(chan struct{})

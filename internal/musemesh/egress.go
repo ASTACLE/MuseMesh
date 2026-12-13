@@ -26,11 +26,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -98,7 +100,13 @@ func planEgress(ctx context.Context, cfg NetworkConfig) (*egressPlan, error) {
 		return &egressPlan{mode: "direct", peers: cfg.Peers}, nil
 	}
 	if mode == "auto" {
-		if anyDirectReachable(ctx, cfg.Peers) || proxyRaw == "" {
+		hasTCP := false
+		for _, peer := range cfg.Peers {
+			if _, ok := parseTCPPeer(peer); ok {
+				hasTCP = true
+			}
+		}
+		if !hasTCP || anyDirectReachable(ctx, cfg.Peers) || proxyRaw == "" {
 			// Direct works, or no proxy to fall back to: hand the
 			// peers over unchanged and let easytier-core report
 			// its own honest failure.
@@ -112,6 +120,14 @@ func planEgress(ctx context.Context, cfg NetworkConfig) (*egressPlan, error) {
 	proxyURL, err := url.Parse(proxyRaw)
 	if err != nil || proxyURL.Host == "" {
 		return nil, fmt.Errorf("unparseable egress proxy %s", redactProxy(proxyRaw))
+	}
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("unsupported egress proxy scheme %q (want http/https/socks5)", proxyURL.Scheme)
+	}
+	if _, _, err := net.SplitHostPort(proxyURL.Host); err != nil {
+		return nil, fmt.Errorf("egress proxy %s has no port (write host:port explicitly)", redactProxy(proxyRaw))
 	}
 	plan := &egressPlan{mode: "proxy", proxyLabel: redactProxy(proxyRaw)}
 	for _, peer := range cfg.Peers {
@@ -158,6 +174,10 @@ type peerForwarder struct {
 	ln     net.Listener
 	proxy  *url.URL
 	target string
+
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	lastLog time.Time
 }
 
 func startPeerForwarder(proxy *url.URL, target string) (*peerForwarder, error) {
@@ -165,13 +185,49 @@ func startPeerForwarder(proxy *url.URL, target string) (*peerForwarder, error) {
 	if err != nil {
 		return nil, fmt.Errorf("egress forwarder listen: %w", err)
 	}
-	f := &peerForwarder{ln: ln, proxy: proxy, target: target}
+	f := &peerForwarder{ln: ln, proxy: proxy, target: target, conns: map[net.Conn]struct{}{}}
 	go f.serve()
 	return f, nil
 }
 
 func (f *peerForwarder) addr() string { return f.ln.Addr().String() }
-func (f *peerForwarder) close()       { _ = f.ln.Close() }
+
+// close stops listening AND drops established forwarded connections:
+// a stopped/restarted network must not leave a live tunnel behind.
+func (f *peerForwarder) close() {
+	_ = f.ln.Close()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for c := range f.conns {
+		_ = c.Close()
+	}
+	f.conns = map[net.Conn]struct{}{}
+}
+
+func (f *peerForwarder) track(c net.Conn) {
+	f.mu.Lock()
+	f.conns[c] = struct{}{}
+	f.mu.Unlock()
+}
+
+func (f *peerForwarder) untrack(c net.Conn) {
+	f.mu.Lock()
+	delete(f.conns, c)
+	f.mu.Unlock()
+}
+
+// logDialFailure surfaces proxy failures (rate-limited, redacted)
+// instead of silent EOF: status alone cannot explain a dead tunnel.
+func (f *peerForwarder) logDialFailure(err error) {
+	f.mu.Lock()
+	if time.Since(f.lastLog) < time.Minute {
+		f.mu.Unlock()
+		return
+	}
+	f.lastLog = time.Now()
+	f.mu.Unlock()
+	log.Printf("musemesh: egress forward to %s via %s failed: %v", f.target, redactProxy(f.proxy.String()), err)
+}
 
 func (f *peerForwarder) serve() {
 	for {
@@ -184,11 +240,16 @@ func (f *peerForwarder) serve() {
 }
 
 func (f *peerForwarder) handle(local net.Conn) {
+	f.track(local)
+	defer f.untrack(local)
 	defer func() { _ = local.Close() }()
 	remote, err := dialViaProxy(f.proxy, f.target, 15*time.Second)
 	if err != nil {
+		f.logDialFailure(err)
 		return
 	}
+	f.track(remote)
+	defer f.untrack(remote)
 	defer func() { _ = remote.Close() }()
 	done := make(chan struct{}, 2)
 	go func() { _, _ = io.Copy(remote, local); done <- struct{}{} }()

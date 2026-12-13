@@ -228,3 +228,44 @@ func TestDeleteShareRootViaSymlinkRefused(t *testing.T) {
 		t.Fatalf("share root was deleted: %v", err)
 	}
 }
+
+func TestEnsureShareDirDefaultAndKeep(t *testing.T) {
+	home := t.TempDir()
+	cfg := DefaultConfig()
+	if err := EnsureShareDir(home, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, "share")
+	if cfg.ShareDir != want {
+		t.Fatalf("default share_dir = %q want %q", cfg.ShareDir, want)
+	}
+	if st, err := os.Stat(want); err != nil || !st.IsDir() {
+		t.Fatalf("default share dir not created: %v", err)
+	}
+	loaded, err := LoadConfig(home)
+	if err != nil || loaded.ShareDir != want {
+		t.Fatalf("default share_dir not persisted: %q %v", loaded.ShareDir, err)
+	}
+	// Existing choice is never overwritten, only created if missing.
+	custom := filepath.Join(home, "my-share")
+	cfg2 := DefaultConfig()
+	cfg2.ShareDir = custom
+	if err := EnsureShareDir(home, &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.ShareDir != custom {
+		t.Fatalf("configured share_dir overwritten: %q", cfg2.ShareDir)
+	}
+	if st, err := os.Stat(custom); err != nil || !st.IsDir() {
+		t.Fatalf("configured share dir not created: %v", err)
+	}
+	// Daemon start fills the default too (fresh onboard node can
+	// serve remote-folder without manual config).
+	d := testDaemon(t, "")
+	if d.cfg.ShareDir == "" {
+		t.Fatal("daemon must default share_dir")
+	}
+	if _, err := d.executeJob(context.Background(), MeshJob{Kind: "folder_list", Path: ""}); err != nil {
+		t.Fatalf("folder_list on default share_dir: %v", err)
+	}
+}
