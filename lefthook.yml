@@ -1,0 +1,11 @@
+# Fast pre-commit checks only. Heavy gates live in CI.
+# Install once per clone: lefthook install
+pre-commit:
+  parallel: true
+  commands:
+    gofmt:
+      glob: "*.go"
+      run: gofmt -w {staged_files}
+      stage_fixed: true
+    go-vet:
+      run: go vet ./...

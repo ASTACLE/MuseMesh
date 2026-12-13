@@ -1,0 +1,37 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build and publish single-file binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: build linux/windows amd64
+        run: |
+          VERSION="$(cat version.txt)"
+          mkdir -p dist
+          for target in linux/amd64 windows/amd64; do
+            os="${target%/*}"; arch="${target#*/}"
+            out="dist/musemesh-${VERSION}-${os}-${arch}"
+            if [ "$os" = "windows" ]; then out="${out}.exe"; fi
+            GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath \
+              -ldflags "-s -w -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=${VERSION}" \
+              -o "$out" ./cmd/musemesh
+          done
+          cd dist && sha256sum musemesh-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

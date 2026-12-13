@@ -1,0 +1,167 @@
+// Package musemesh is the MuseMesh node tool: a single-file agent that
+// runs on each Muse cloud computer, joins the Link network through an
+// embedded/managed EasyTier core (no-tun), holds the node's identity so
+// the Muse process itself never touches credentials, watches the project
+// directory for real changes (sentinel), and forwards reports and
+// heartbeats to MuseBridge.
+//
+// Everything machine-specific is parameterized through Config; nothing
+// about a particular user, host, or network is baked into the binary.
+package musemesh
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Version is stamped at build time via
+// -ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=x.y.z
+var Version = "dev"
+
+// NetworkConfig describes how the node joins the mesh network.
+// Peers are initial-node URIs (e.g. tcp://host:443); at least one is
+// required when Enabled. LinkSecret is NOT stored here: it lives in the
+// encrypted identity store and is handed to easytier-core through the
+// ET_NETWORK_SECRET environment variable, never argv.
+type NetworkConfig struct {
+	Enabled     bool     `json:"enabled"`
+	CorePath    string   `json:"core_path"`     // easytier-core binary; empty = look beside musemesh, then PATH
+	NetworkName string   `json:"network_name"`  // e.g. "Link"
+	VirtualIP   string   `json:"virtual_ip"`    // assigned by MuseBridge, e.g. "10.0.0.21/24"
+	Peers       []string `json:"peers"`         // initial node URIs
+	MBVirtualIP string   `json:"mb_virtual_ip"` // MuseBridge node address in the mesh
+	MBPort      int      `json:"mb_port"`       // MuseBridge gateway port
+	ForwardPort int      `json:"forward_port"`  // local loopback port forwarded to MB
+	RPCPort     int      `json:"rpc_port"`      // easytier rpc portal on loopback
+}
+
+// Config is the node tool's on-disk configuration (no secrets).
+type Config struct {
+	NodeName string `json:"node_name"`
+	Device   string `json:"device"`
+	MBURL    string `json:"mb_url"` // gateway base URL the node talks to (usually the local forward)
+	Listen   string `json:"listen"` // local loopback API for the Muse process
+	WatchDir string `json:"watch_dir"`
+	// ShareDir is the only directory remote-folder and file-receive
+	// jobs may touch. Empty = those jobs are refused on this node.
+	ShareDir string `json:"share_dir"`
+	// UpdateManifestURL, when set, is polled for a signed update
+	// manifest. UpdatePubKey is the base64 ed25519 public key that
+	// must have signed it; without a key updates are refused.
+	UpdateManifestURL string        `json:"update_manifest_url"`
+	UpdatePubKey      string        `json:"update_pubkey"`
+	TaskID            string        `json:"task_id"`
+	HeartbeatSec      int           `json:"heartbeat_sec"`
+	SentinelSec       int           `json:"sentinel_sec"`
+	Network           NetworkConfig `json:"network"`
+}
+
+// DefaultConfig returns parameterized defaults. MBURL points at the
+// local EasyTier forward; it can be overridden for direct/LAN setups.
+func DefaultConfig() Config {
+	return Config{
+		MBURL:        "http://127.0.0.1:18080",
+		Listen:       "127.0.0.1:18081",
+		HeartbeatSec: 60,
+		SentinelSec:  20,
+		Network: NetworkConfig{
+			MBPort:      18080,
+			ForwardPort: 18080,
+			RPCPort:     15889,
+		},
+	}
+}
+
+// HomeDir resolves the node state directory: explicit flag value wins,
+// then MUSEMESH_HOME, then ~/.musemesh.
+func HomeDir(explicit string) (string, error) {
+	if strings.TrimSpace(explicit) != "" {
+		return explicit, nil
+	}
+	if v := strings.TrimSpace(os.Getenv("MUSEMESH_HOME")); v != "" {
+		return v, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home dir: %w", err)
+	}
+	return filepath.Join(home, ".musemesh"), nil
+}
+
+func configPath(home string) string { return filepath.Join(home, "config.json") }
+
+// LoadConfig reads config.json under home, layering it over defaults.
+// A missing file yields defaults (first run), not an error.
+func LoadConfig(home string) (Config, error) {
+	cfg := DefaultConfig()
+	data, err := os.ReadFile(configPath(home))
+	if errors.Is(err, os.ErrNotExist) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("parse %s: %w", configPath(home), err)
+	}
+	return cfg, nil
+}
+
+// SaveConfig writes config.json (0600; it holds no secrets but there is
+// no reason for other local users to read node topology).
+func SaveConfig(home string, cfg Config) error {
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(configPath(home), append(data, '\n'), 0o600)
+}
+
+// Validate reports configuration problems that would make the node
+// silently useless. It never invents values.
+func (c Config) Validate() error {
+	if strings.TrimSpace(c.MBURL) == "" {
+		return errors.New("mb_url is empty")
+	}
+	// The local API carries report/knock power; it must never bind
+	// beyond loopback, whatever the config file says.
+	host, _, err := net.SplitHostPort(c.Listen)
+	if err != nil {
+		return fmt.Errorf("listen %q: %w", c.Listen, err)
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen %q must be a loopback address", c.Listen)
+	}
+	if c.HeartbeatSec < 5 || c.HeartbeatSec > 120 {
+		// Upper bound keeps MB's 3-minute offline threshold honest:
+		// a slower heartbeat would flap the node fake-offline.
+		return fmt.Errorf("heartbeat_sec %d out of range (5-120)", c.HeartbeatSec)
+	}
+	if c.SentinelSec < 2 {
+		return fmt.Errorf("sentinel_sec %d too small (min 2)", c.SentinelSec)
+	}
+	if c.Network.Enabled {
+		n := c.Network
+		if strings.TrimSpace(n.NetworkName) == "" {
+			return errors.New("network.network_name is empty")
+		}
+		if len(n.Peers) == 0 {
+			return errors.New("network.peers is empty: need at least one initial node URI")
+		}
+		if strings.TrimSpace(n.MBVirtualIP) == "" {
+			return errors.New("network.mb_virtual_ip is empty")
+		}
+		if n.ForwardPort <= 0 || n.MBPort <= 0 {
+			return errors.New("network forward/mb port must be positive")
+		}
+	}
+	return nil
+}

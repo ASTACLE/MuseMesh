@@ -1,0 +1,5 @@
+/musemesh
+/musemesh.exe
+*.old
+dist/
+test.log

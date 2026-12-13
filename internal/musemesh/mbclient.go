@@ -1,0 +1,313 @@
+package musemesh
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// MBClient talks to the MuseBridge gateway API. Endpoint shapes mirror
+// internal/gateway in this repository:
+//
+//	GET  /api/v1/health            -> {ok, version}
+//	POST /api/v1/pairing/exchange  {code,name,avatar,device} blocks
+//	                               until the user approves/rejects in
+//	                               MB (110s server timeout, 408 = retry
+//	                               with same code); returns NO
+//	                               credential by design.
+//	POST /api/v1/report            Bearer auth; plan/narrative report,
+//	                               returns task_id when starting.
+//	POST /api/v1/heartbeat         Bearer auth; {task_id, phase,
+//	                               detail, files_changed}
+type MBClient struct {
+	BaseURL string
+	Token   func() string // current access key; may return "" pre-onboard
+	HTTP    *http.Client
+}
+
+func NewMBClient(baseURL string, token func() string) *MBClient {
+	return &MBClient{
+		BaseURL: strings.TrimRight(baseURL, "/"),
+		Token:   token,
+		HTTP:    &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+// APIError is a non-2xx MuseBridge response. Code is the stable
+// machine-readable field; branch on it, never on Message.
+type APIError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("musebridge http %d (%s): %s", e.Status, e.Code, e.Message)
+}
+
+func (c *MBClient) do(ctx context.Context, method, path string, body any, auth bool) (map[string]any, error) {
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reader)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if auth {
+		tok := ""
+		if c.Token != nil {
+			tok = c.Token()
+		}
+		if tok == "" {
+			return nil, fmt.Errorf("no access key stored yet: finish onboarding first")
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	_ = json.Unmarshal(data, &out)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := out["error"].(string)
+		code, _ := out["code"].(string)
+		if msg == "" {
+			msg = strings.TrimSpace(string(data))
+		}
+		return out, &APIError{Status: resp.StatusCode, Code: code, Message: msg}
+	}
+	return out, nil
+}
+
+// Health checks gateway reachability (no auth, no secrets exposed).
+func (c *MBClient) Health(ctx context.Context) (map[string]any, error) {
+	return c.do(ctx, http.MethodGet, "/api/v1/health", nil, false)
+}
+
+// KnockResult is a successful pairing exchange. Note the absence of
+// any credential: the user copies the access key from the MB account
+// row into the secure dialog, and the node stores it via IdentityStore.
+type KnockResult struct {
+	Approved       bool
+	Gateway        string
+	NetworkEnabled bool
+	Next           string
+}
+
+// Knock performs one pairing exchange attempt. The server blocks up to
+// ~110s waiting for the user to approve, so the HTTP client timeout is
+// raised for this call. A 408 APIError means "still waiting, retry
+// with the same code" — see KnockWait.
+func (c *MBClient) Knock(ctx context.Context, code, name, device string) (KnockResult, error) {
+	clone := *c
+	clone.HTTP = &http.Client{Timeout: 130 * time.Second}
+	out, err := clone.do(ctx, http.MethodPost, "/api/v1/pairing/exchange", map[string]any{
+		"code": code, "name": name, "device": device,
+	}, false)
+	if err != nil {
+		return KnockResult{}, err
+	}
+	res := KnockResult{}
+	res.Approved, _ = out["approved"].(bool)
+	res.Gateway, _ = out["gateway"].(string)
+	res.NetworkEnabled, _ = out["network_enabled"].(bool)
+	res.Next, _ = out["next"].(string)
+	return res, nil
+}
+
+// KnockWait retries Knock on 408 (user has not decided yet) until
+// approval, rejection, or ctx ends. Invite codes expire server-side
+// (30 min), so callers should bound ctx accordingly.
+func (c *MBClient) KnockWait(ctx context.Context, code, name, device string) (KnockResult, error) {
+	for {
+		res, err := c.Knock(ctx, code, name, device)
+		if err == nil {
+			return res, nil
+		}
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusRequestTimeout {
+			select {
+			case <-ctx.Done():
+				return KnockResult{}, ctx.Err()
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+		return KnockResult{}, err
+	}
+}
+
+// Report forwards a plan/narrative report. The payload is passed
+// through as-is so the node never lags MB's report schema; MB
+// validates (Chinese text required, doing/narrative required).
+func (c *MBClient) Report(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	return c.do(ctx, http.MethodPost, "/api/v1/report", payload, true)
+}
+
+// Heartbeat sends a sentinel/keepalive heartbeat for a task.
+// filesChanged must reflect real observed changes; a bare timer tick
+// uses phase "alive" with filesChanged 0 and does not count as
+// progress on the MB side.
+func (c *MBClient) Heartbeat(ctx context.Context, taskID, phase, detail string, filesChanged int) (map[string]any, error) {
+	return c.do(ctx, http.MethodPost, "/api/v1/heartbeat", map[string]any{
+		"task_id": taskID, "phase": phase, "detail": detail, "files_changed": filesChanged,
+	}, true)
+}
+
+// NodeStatus posts this node's registry status to MuseBridge
+// (POST /api/v1/node/status, Bearer auth). The node console page
+// merges it with the account list; stale nodes show offline.
+func (c *MBClient) NodeStatus(ctx context.Context, payload map[string]any) error {
+	_, err := c.do(ctx, http.MethodPost, "/api/v1/node/status", payload, true)
+	return err
+}
+
+// Verify checks the stored access key against the auth-only identity
+// endpoint (GET /api/v1/whoami). "Key stored" must never be reported
+// as "onboarded" without this: a wrong/revoked key fails here. It
+// deliberately avoids /roots, which depends on 1MCP being up.
+func (c *MBClient) Verify(ctx context.Context) error {
+	_, err := c.do(ctx, http.MethodGet, "/api/v1/whoami", nil, true)
+	return err
+}
+
+// ClaimJobs polls MB for jobs addressed to this node that are approved
+// and claimable. Pending-approval exec jobs are never returned.
+func (c *MBClient) ClaimJobs(ctx context.Context) ([]MeshJob, error) {
+	out, err := c.do(ctx, http.MethodPost, "/api/v1/node/jobs/claim", map[string]any{}, true)
+	if err != nil {
+		return nil, err
+	}
+	data, _ := json.Marshal(out["jobs"])
+	var jobs []MeshJob
+	if err := json.Unmarshal(data, &jobs); err != nil {
+		return nil, err
+	}
+	return jobs, nil
+}
+
+// JobResult reports a claimed job's outcome back to MB.
+func (c *MBClient) JobResult(ctx context.Context, id string, ok bool, result, errText string) error {
+	_, err := c.do(ctx, http.MethodPost, "/api/v1/node/jobs/"+url.PathEscape(id)+"/result",
+		map[string]any{"ok": ok, "result": result, "error": errText}, true)
+	return err
+}
+
+// SubmitMeshJob sends a task description or exec request to a peer node.
+func (c *MBClient) SubmitMeshJob(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	return c.do(ctx, http.MethodPost, "/api/v1/mesh/submit", payload, true)
+}
+
+// MeshJobStatus polls one job this node sent or received.
+func (c *MBClient) MeshJobStatus(ctx context.Context, id string) (map[string]any, error) {
+	return c.do(ctx, http.MethodGet, "/api/v1/mesh/jobs/"+url.PathEscape(id), nil, true)
+}
+
+// SendMeshFile uploads a local file to the MB spool for delivery to a
+// peer node. The SHA256 is computed here and verified by MB and again
+// by the receiver.
+func (c *MBClient) SendMeshFile(ctx context.Context, to, path string) (map[string]any, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	tok := ""
+	if c.Token != nil {
+		tok = c.Token()
+	}
+	if tok == "" {
+		return nil, fmt.Errorf("no access key stored yet: finish onboarding first")
+	}
+	q := url.Values{"to": {to}, "name": {pathBase(path)}, "sha256": {hex.EncodeToString(h.Sum(nil))}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		c.BaseURL+"/api/v1/mesh/send-file?"+q.Encode(), f)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	clone := *c
+	clone.HTTP = &http.Client{Timeout: 10 * time.Minute}
+	resp, err := clone.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var out map[string]any
+	_ = json.Unmarshal(data, &out)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := out["error"].(string)
+		return out, &APIError{Status: resp.StatusCode, Message: msg}
+	}
+	return out, nil
+}
+
+func pathBase(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+// DownloadMeshFile streams a spooled file addressed to this node.
+func (c *MBClient) DownloadMeshFile(ctx context.Context, jobID string) (io.ReadCloser, error) {
+	tok := ""
+	if c.Token != nil {
+		tok = c.Token()
+	}
+	if tok == "" {
+		return nil, fmt.Errorf("no access key stored yet")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		c.BaseURL+"/api/v1/mesh/files/"+url.PathEscape(jobID), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	clone := *c
+	clone.HTTP = &http.Client{Timeout: 10 * time.Minute}
+	resp, err := clone.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		return nil, &APIError{Status: resp.StatusCode, Message: strings.TrimSpace(string(data))}
+	}
+	return resp.Body, nil
+}
