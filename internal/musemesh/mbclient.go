@@ -108,6 +108,13 @@ func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
 		if secs < 0 {
 			return 0, false
 		}
+		// Cap before converting: a huge hint (buggy/hostile server)
+		// would overflow time.Duration and wrap negative, turning
+		// the backoff into an immediate retry. retryWait applies
+		// the tighter operational cap on top of this.
+		if secs > 30*24*3600 {
+			secs = 30 * 24 * 3600
+		}
 		return time.Duration(secs) * time.Second, true
 	}
 	if when, err := http.ParseTime(v); err == nil {
@@ -369,6 +376,12 @@ func (c *MBClient) SendMeshFile(ctx context.Context, to, path string) (map[strin
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Content-Type", "application/octet-stream")
+		// Expect: 100-continue (protocol v1): MB runs every refusal
+		// check (permission/size/concurrency/quota) before reading
+		// the body, so with this header a refused large upload gets
+		// its 403/413/429/507 response cleanly instead of the
+		// connection resetting mid-body and hiding the status.
+		req.Header.Set("Expect", "100-continue")
 		resp, err := clone.HTTP.Do(req)
 		if err != nil {
 			return nil, err

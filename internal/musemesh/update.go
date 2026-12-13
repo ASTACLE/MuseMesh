@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -102,11 +103,48 @@ var probeNewBinary = func(ctx context.Context, path, wantVersion string) error {
 	if err != nil {
 		return fmt.Errorf("new binary version probe failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	want := strings.TrimPrefix(strings.TrimSpace(wantVersion), "v")
-	if want == "" || !strings.Contains(string(out), want) {
-		return fmt.Errorf("new binary reports %q, manifest says %s", strings.TrimSpace(string(out)), wantVersion)
+	// Exact match on the whole report ("musemesh v0.1.2"): a
+	// substring check would accept v0.1.20 for a v0.1.2 manifest.
+	got := strings.TrimSpace(string(out))
+	if wantVersion == "" || got != "musemesh "+wantVersion {
+		return fmt.Errorf("new binary reports %q, manifest says %s", got, wantVersion)
 	}
 	return nil
+}
+
+// updateFailure classifies an ApplyUpdate error for cooldown:
+// bad=true means this version itself is defective (signature, hash,
+// probe) and retrying the same bytes cannot help; bad=false is a
+// transient failure (network, server, local filesystem) where the
+// same version may well succeed later.
+type updateFailure struct {
+	bad bool
+	err error
+}
+
+func (e *updateFailure) Error() string { return e.err.Error() }
+func (e *updateFailure) Unwrap() error { return e.err }
+
+func badVersion(err error) error { return &updateFailure{bad: true, err: err} }
+func transient(err error) error  { return &updateFailure{bad: false, err: err} }
+func isBadVersion(err error) bool {
+	var f *updateFailure
+	return errors.As(err, &f) && f.bad
+}
+
+// updateHTTPClient refuses redirect downgrades: every hop must pass
+// validateUpdateURL, so an https manifest/binary URL can never be
+// redirected to plaintext http off-loopback.
+func updateHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many update redirects")
+			}
+			return validateUpdateURL(req.URL.String())
+		},
+	}
 }
 
 // ApplyUpdate downloads, verifies and swaps the running binary,
@@ -116,22 +154,22 @@ var probeNewBinary = func(ctx context.Context, path, wantVersion string) error {
 // self-check.
 func ApplyUpdate(ctx context.Context, m UpdateManifest, pubKeyB64, exePath string) error {
 	if err := VerifyManifest(m, pubKeyB64); err != nil {
-		return err
+		return badVersion(err)
 	}
 	if err := validateUpdateURL(m.URL); err != nil {
-		return err
+		return badVersion(err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.URL, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	resp, err := updateHTTPClient(5 * time.Minute).Do(req)
 	if err != nil {
-		return err
+		return transient(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("update download http %d", resp.StatusCode)
+		return transient(fmt.Errorf("update download http %d", resp.StatusCode))
 	}
 	dir := filepath.Dir(exePath)
 	pattern := ".musemesh-update-*"
@@ -147,12 +185,12 @@ func ApplyUpdate(ctx context.Context, m UpdateManifest, pubKeyB64, exePath strin
 	if _, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, 512<<20)); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return err
+		return transient(err)
 	}
 	_ = tmp.Close()
 	if hex.EncodeToString(h.Sum(nil)) != strings.ToLower(m.SHA256) {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("update binary sha256 mismatch, discarded")
+		return badVersion(fmt.Errorf("update binary sha256 mismatch, discarded"))
 	}
 	if err := os.Chmod(tmpName, 0o755); err != nil {
 		_ = os.Remove(tmpName)
@@ -162,7 +200,7 @@ func ApplyUpdate(ctx context.Context, m UpdateManifest, pubKeyB64, exePath strin
 	// manifest version, or it is discarded with the old one intact.
 	if err := probeNewBinary(ctx, tmpName, m.Version); err != nil {
 		_ = os.Remove(tmpName)
-		return err
+		return badVersion(err)
 	}
 	oldPath := exePath + ".old"
 	_ = os.Remove(oldPath)
@@ -209,7 +247,7 @@ func (d *Daemon) CheckUpdate(ctx context.Context) (*UpdateManifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := updateHTTPClient(30 * time.Second).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -227,8 +265,8 @@ func (d *Daemon) CheckUpdate(ctx context.Context) (*UpdateManifest, error) {
 	if !versionNewer(m.Version, Version) {
 		return nil, nil // same or downgrade replay: refused
 	}
-	if st := d.loadUpdateState(); st.AppliedVersion == m.Version || st.Cooled[m.Version] {
-		return nil, nil // already applied (awaiting restart) or cooled
+	if st := d.loadUpdateState(); st.AppliedVersion == m.Version || st.cooled(m.Version, time.Now()) {
+		return nil, nil // already applied (awaiting restart) or still cooled
 	}
 	return &m, nil
 }
@@ -257,9 +295,14 @@ func (d *Daemon) updateLoop(ctx context.Context) {
 			}
 			if err := ApplyUpdate(ctx, *m, d.cfg.UpdatePubKey, exe); err != nil {
 				st := d.loadUpdateState()
-				st.Cooled[m.Version] = true
+				kind := "transient"
+				cool := transientCooldown
+				if isBadVersion(err) {
+					kind, cool = "bad version", badVersionCooldown
+				}
+				st.cool(m.Version, time.Now().Add(cool))
 				d.saveUpdateState(st)
-				d.log.Printf("musemesh: update to %s failed (cooled down): %v", m.Version, err)
+				d.log.Printf("musemesh: update to %s failed (%s, cooled %s): %v", m.Version, kind, cool, err)
 			} else {
 				st := d.loadUpdateState()
 				st.AppliedVersion = m.Version
@@ -277,12 +320,69 @@ func (d *Daemon) updateLoop(ctx context.Context) {
 	}
 }
 
+// Cooldown lengths by failure class: a defective version stays out
+// for a week (a fixed re-release under a new version number is the
+// way back; expiry also unblocks a corrected same-version manifest),
+// a transient failure only until shortly after the next check tick.
+const (
+	badVersionCooldown = 7 * 24 * time.Hour
+	transientCooldown  = time.Hour
+)
+
+// cooledVersions maps version -> cooldown expiry. The v0.1.1 format
+// stored plain booleans (cooled forever); those decode as a one-day
+// cooldown from load time so old state neither breaks nor blocks a
+// version permanently.
+type cooledVersions map[string]time.Time
+
+func (c *cooledVersions) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	out := cooledVersions{}
+	for v, msg := range raw {
+		var expiry time.Time
+		if err := json.Unmarshal(msg, &expiry); err == nil {
+			out[v] = expiry
+			continue
+		}
+		var legacy bool
+		if err := json.Unmarshal(msg, &legacy); err == nil && legacy {
+			out[v] = time.Now().Add(24 * time.Hour)
+		}
+	}
+	*c = out
+	return nil
+}
+
 // updateState persists applied/cooled versions across restarts so a
 // swapped-but-not-restarted binary is never re-applied over .old.
 type updateState struct {
-	AppliedVersion string          `json:"applied_version,omitempty"`
-	PendingCheck   bool            `json:"pending_check,omitempty"`
-	Cooled         map[string]bool `json:"cooled,omitempty"`
+	AppliedVersion string         `json:"applied_version,omitempty"`
+	PendingCheck   bool           `json:"pending_check,omitempty"`
+	Cooled         cooledVersions `json:"cooled,omitempty"`
+}
+
+// cooled reports whether version is inside its cooldown at now.
+func (st updateState) cooled(version string, now time.Time) bool {
+	expiry, ok := st.Cooled[version]
+	return ok && now.Before(expiry)
+}
+
+// cool records a cooldown expiry, pruning entries already expired so
+// the state file stays bounded.
+func (st *updateState) cool(version string, expiry time.Time) {
+	if st.Cooled == nil {
+		st.Cooled = cooledVersions{}
+	}
+	now := time.Now()
+	for v, e := range st.Cooled {
+		if !now.Before(e) {
+			delete(st.Cooled, v)
+		}
+	}
+	st.Cooled[version] = expiry
 }
 
 func (d *Daemon) updateStatePath() string { return filepath.Join(d.home, "update-state.json") }
@@ -293,14 +393,50 @@ func (d *Daemon) loadUpdateState() updateState {
 		_ = json.Unmarshal(data, &st)
 	}
 	if st.Cooled == nil {
-		st.Cooled = map[string]bool{}
+		st.Cooled = cooledVersions{}
 	}
 	return st
 }
 
+// saveUpdateState writes atomically (same-directory temp + fsync +
+// rename, 0600): a crash mid-write must never leave a truncated
+// state that loses the applied version or a cooldown.
 func (d *Daemon) saveUpdateState(st updateState) {
-	data, _ := json.Marshal(st)
-	_ = os.WriteFile(d.updateStatePath(), data, 0o600)
+	data, err := json.Marshal(st)
+	if err != nil {
+		d.log.Printf("musemesh: encode update state: %v", err)
+		return
+	}
+	path := d.updateStatePath()
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".update-state-*")
+	if err != nil {
+		d.log.Printf("musemesh: save update state: %v", err)
+		return
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		d.log.Printf("musemesh: save update state: %v", err)
+		return
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		d.log.Printf("musemesh: save update state: %v", err)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		d.log.Printf("musemesh: save update state: %v", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		d.log.Printf("musemesh: save update state: %v", err)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		d.log.Printf("musemesh: save update state: %v", err)
+	}
 }
 
 // versionNewer compares dotted numeric versions (v prefix optional).
@@ -384,7 +520,7 @@ func (d *Daemon) selfCheckAfterUpdate() {
 		exe, _ := os.Executable()
 		d.log.Printf("musemesh: post-update self-check failed (%v), rolling back", err)
 		if rerr := RollbackUpdate(exe); rerr == nil {
-			st.Cooled[st.AppliedVersion] = true
+			st.cool(st.AppliedVersion, time.Now().Add(badVersionCooldown))
 			st.PendingCheck = false
 			d.saveUpdateState(st)
 			os.Exit(1) // service/watchdog restarts the rolled-back binary
