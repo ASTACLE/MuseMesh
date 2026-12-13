@@ -4,11 +4,24 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
-## Unreleased
+## v0.1.1 — 2026-12-13
 
-- GitHub 自动镜像恢复（纯运维，不升版本号）：PC 裸仓库
-  post-receive 钩子只入队，交互会话 worker 每 5 分钟对账
-  推送 main+tags；本条同时作自动同步实测提交。
+- 自动更新全链路补齐并本地实测：发布清单格式定版
+  （docs/release-signing.md，含签名工具 tools/sign-manifest.go
+  与密钥保管方案，真密钥待作者定方案后生成）；下载后替换前
+  跑新二进制 `version` 自检（错架构/损坏拒绝、旧版不动）；
+  首启健康门加版本对账，不过回滚 `.old` 并冷却；清单/下载
+  地址只许 https（回环 http 供本地测试）；`update-check`
+  未配置时明说拒绝更新，不再报「无更新」。
+- 429 退避：节点工具收到 429 等 `Retry-After`（封顶 120 秒，
+  无头时 1/2/4 秒指数退避）原样重试至多 3 次，含文件上传/
+  下载；敲门不重试（已有 408 语义）。协议 v1 兼容变化，
+  docs/protocol.md 已注明。
+- 接入准备：ONBOARDING 短提示词与 MB 网关实际生成文案逐字
+  对齐，配置表补 `share_dir`/`update_*`，子命令清单补
+  `install-service`/`update-check`。
+- GitHub 自动镜像恢复（纯运维）：PC 裸仓库 post-receive
+  钩子只入队，交互会话 worker 每 5 分钟对账推送 main+tags。
 
 ## v0.1.0 — 2026-12-13
 

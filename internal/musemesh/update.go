@@ -9,17 +9,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+
+	"github.com/ASTACLE/MuseMesh/internal/procwin"
 )
 
-// Self-update (step 8). The manifest is a small JSON document:
+// Self-update (step 8). The manifest is a small JSON document
+// (full format + signing/key custody: docs/release-signing.md):
 //
-//	{"version":"0.5.0","url":"https://.../musemesh_linux_amd64",
-//	 "sha256":"<hex>","signature":"<base64 ed25519 over version+sha256>"}
+//	{"version":"v0.1.1","url":"https://.../musemesh-v0.1.1-linux-amd64",
+//	 "sha256":"<hex>","signature":"<base64 ed25519 over version\nsha256\nurl>"}
 //
 // Rules, from docs/musemesh-research.md: checksum alone is not enough
 // (same-source swap), so a signature by the pinned public key in
@@ -57,6 +64,51 @@ func VerifyManifest(m UpdateManifest, pubKeyB64 string) error {
 	return nil
 }
 
+// validateUpdateURL allows https anywhere, http only on loopback
+// (local test servers). The signature already protects integrity;
+// this keeps a manifest from silently downgrading the download
+// channel to plaintext on the open network.
+func validateUpdateURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("bad update url %q", raw)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		if u.Hostname() == "localhost" {
+			return nil
+		}
+	}
+	return fmt.Errorf("update url must be https (http only on loopback): %q", raw)
+}
+
+// probeNewBinary runs the downloaded binary's `version` command
+// before it replaces the running one: catches wrong-arch/corrupt/
+// non-starting builds while the old binary is still in place. The
+// binary is signature- and sha256-verified before this runs, so
+// executing it adds no trust beyond the pinned key. A var so tests
+// can stub it (a shell-script fake cannot exec on Windows).
+var probeNewBinary = func(ctx context.Context, path, wantVersion string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "version")
+	procwin.Hide(cmd) // no console flash on Windows desktops
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("new binary version probe failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	want := strings.TrimPrefix(strings.TrimSpace(wantVersion), "v")
+	if want == "" || !strings.Contains(string(out), want) {
+		return fmt.Errorf("new binary reports %q, manifest says %s", strings.TrimSpace(string(out)), wantVersion)
+	}
+	return nil
+}
+
 // ApplyUpdate downloads, verifies and swaps the running binary,
 // keeping the previous one at <exe>.old for rollback. It does not
 // restart the process; the caller (service manager / watchdog) does,
@@ -64,6 +116,9 @@ func VerifyManifest(m UpdateManifest, pubKeyB64 string) error {
 // self-check.
 func ApplyUpdate(ctx context.Context, m UpdateManifest, pubKeyB64, exePath string) error {
 	if err := VerifyManifest(m, pubKeyB64); err != nil {
+		return err
+	}
+	if err := validateUpdateURL(m.URL); err != nil {
 		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.URL, nil)
@@ -79,7 +134,11 @@ func ApplyUpdate(ctx context.Context, m UpdateManifest, pubKeyB64, exePath strin
 		return fmt.Errorf("update download http %d", resp.StatusCode)
 	}
 	dir := filepath.Dir(exePath)
-	tmp, err := os.CreateTemp(dir, ".musemesh-update-*")
+	pattern := ".musemesh-update-*"
+	if runtime.GOOS == "windows" {
+		pattern += ".exe" // exec probe needs the suffix on Windows
+	}
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}
@@ -96,6 +155,12 @@ func ApplyUpdate(ctx context.Context, m UpdateManifest, pubKeyB64, exePath strin
 		return fmt.Errorf("update binary sha256 mismatch, discarded")
 	}
 	if err := os.Chmod(tmpName, 0o755); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	// Pre-swap self-check: the new binary must start and report the
+	// manifest version, or it is discarded with the old one intact.
+	if err := probeNewBinary(ctx, tmpName, m.Version); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
@@ -136,6 +201,9 @@ func RollbackUpdate(exePath string) error {
 func (d *Daemon) CheckUpdate(ctx context.Context) (*UpdateManifest, error) {
 	if strings.TrimSpace(d.cfg.UpdateManifestURL) == "" {
 		return nil, nil
+	}
+	if err := validateUpdateURL(d.cfg.UpdateManifestURL); err != nil {
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.cfg.UpdateManifestURL, nil)
 	if err != nil {
@@ -284,8 +352,27 @@ func versionNewer(candidate, current string) bool {
 	return false
 }
 
+// postUpdateCheckError is the first-start health gate after an
+// update swap: config must validate, the encrypted identity must
+// still load (absent identity = not onboarded yet, not a failure),
+// and the running binary must actually be the applied version
+// (dev builds skip the version check).
+func (d *Daemon) postUpdateCheckError(st updateState) error {
+	if err := d.cfg.Validate(); err != nil {
+		return fmt.Errorf("config invalid after update: %w", err)
+	}
+	if _, err := d.store.Load(); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("identity unreadable after update: %w", err)
+	}
+	if Version != "dev" && st.AppliedVersion != "" &&
+		strings.TrimPrefix(Version, "v") != strings.TrimPrefix(st.AppliedVersion, "v") {
+		return fmt.Errorf("running %s but update applied %s", Version, st.AppliedVersion)
+	}
+	return nil
+}
+
 // selfCheckAfterUpdate runs at daemon start: if the previous run
-// applied an update and this binary cannot load its identity, roll
+// applied an update and this binary fails the health gate, roll
 // back to .old, cool the bad version, and exit so the service layer
 // restarts the old binary. A healthy start clears the pending flag.
 func (d *Daemon) selfCheckAfterUpdate() {
@@ -293,7 +380,7 @@ func (d *Daemon) selfCheckAfterUpdate() {
 	if !st.PendingCheck {
 		return
 	}
-	if _, err := d.store.Load(); err != nil && !os.IsNotExist(err) {
+	if err := d.postUpdateCheckError(st); err != nil {
 		exe, _ := os.Executable()
 		d.log.Printf("musemesh: post-update self-check failed (%v), rolling back", err)
 		if rerr := RollbackUpdate(exe); rerr == nil {

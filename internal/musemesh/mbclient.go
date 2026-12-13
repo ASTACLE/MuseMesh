@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,6 +34,11 @@ type MBClient struct {
 	BaseURL string
 	Token   func() string // current access key; may return "" pre-onboard
 	HTTP    *http.Client
+
+	// 429 backoff knobs; zero values mean defaults (3 retries,
+	// real sleep). Tests inject retrySleep to observe waits.
+	maxRetries int
+	retrySleep func(ctx context.Context, d time.Duration) error
 }
 
 func NewMBClient(baseURL string, token func() string) *MBClient {
@@ -49,63 +55,159 @@ type APIError struct {
 	Status  int
 	Code    string
 	Message string
+	// RetryAfter is the server's Retry-After hint on a 429 (0 = none).
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("musebridge http %d (%s): %s", e.Status, e.Code, e.Message)
 }
 
-func (c *MBClient) do(ctx context.Context, method, path string, body any, auth bool) (map[string]any, error) {
-	var reader io.Reader
+// 429 backoff (docs/protocol.md 文件中继限流): MB rejects over-limit
+// requests before processing them, so a 429 is never a half-applied
+// operation — retrying the identical request cannot duplicate work.
+// Retryable calls therefore wait out Retry-After (RFC 9110: delay
+// seconds or HTTP-date) and retry, bounded. Knock is the one
+// non-retryable call: it blocks on human approval and has its own
+// 408 retry loop in KnockWait.
+const (
+	defaultMaxRetries = 3
+	maxRetryWait      = 120 * time.Second
+)
+
+func (c *MBClient) retryLimit() int {
+	if c.maxRetries > 0 {
+		return c.maxRetries
+	}
+	return defaultMaxRetries
+}
+
+func (c *MBClient) sleep(ctx context.Context, d time.Duration) error {
+	if c.retrySleep != nil {
+		return c.retrySleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// parseRetryAfter reads a Retry-After header value (delay-seconds or
+// HTTP-date). ok=false means absent/unparseable: caller falls back
+// to exponential backoff.
+func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if when, err := http.ParseTime(v); err == nil {
+		if d := when.Sub(now); d > 0 {
+			return d, true
+		}
+		return 0, true
+	}
+	return 0, false
+}
+
+// retryWait is how long to wait before retry attempt n (0-based):
+// the server's Retry-After when given, else 1s/2s/4s exponential.
+// Either way capped, so a hostile or buggy hint cannot park the
+// node forever; ctx cancellation still interrupts the wait.
+func retryWait(attempt int, header string) time.Duration {
+	if d, ok := parseRetryAfter(header, time.Now()); ok {
+		if d > maxRetryWait {
+			return maxRetryWait
+		}
+		return d
+	}
+	d := time.Second << attempt
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d
+}
+
+// do performs one JSON API call. retryable=true opts into 429
+// backoff (see above); the request body is re-sent byte-identical.
+func (c *MBClient) do(ctx context.Context, method, path string, body any, auth, retryable bool) (map[string]any, error) {
+	var payload []byte
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
 			return nil, err
 		}
-		reader = bytes.NewReader(data)
+		payload = data
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reader)
-	if err != nil {
-		return nil, err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
+	tok := ""
 	if auth {
-		tok := ""
 		if c.Token != nil {
 			tok = c.Token()
 		}
 		if tok == "" {
 			return nil, fmt.Errorf("no access key stored yet: finish onboarding first")
 		}
-		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	var out map[string]any
-	_ = json.Unmarshal(data, &out)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := out["error"].(string)
-		code, _ := out["code"].(string)
-		if msg == "" {
-			msg = strings.TrimSpace(string(data))
+	for attempt := 0; ; attempt++ {
+		var reader io.Reader
+		if payload != nil {
+			reader = bytes.NewReader(payload)
 		}
-		return out, &APIError{Status: resp.StatusCode, Code: code, Message: msg}
+		req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reader)
+		if err != nil {
+			return nil, err
+		}
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if auth {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && retryable && attempt < c.retryLimit() {
+			if err := c.sleep(ctx, retryWait(attempt, resp.Header.Get("Retry-After"))); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		var out map[string]any
+		_ = json.Unmarshal(data, &out)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg, _ := out["error"].(string)
+			code, _ := out["code"].(string)
+			if msg == "" {
+				msg = strings.TrimSpace(string(data))
+			}
+			apiErr := &APIError{Status: resp.StatusCode, Code: code, Message: msg}
+			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				apiErr.RetryAfter = d
+			}
+			return out, apiErr
+		}
+		return out, nil
 	}
-	return out, nil
 }
 
 // Health checks gateway reachability (no auth, no secrets exposed).
 func (c *MBClient) Health(ctx context.Context) (map[string]any, error) {
-	return c.do(ctx, http.MethodGet, "/api/v1/health", nil, false)
+	return c.do(ctx, http.MethodGet, "/api/v1/health", nil, false, true)
 }
 
 // KnockResult is a successful pairing exchange. Note the absence of
@@ -127,7 +229,7 @@ func (c *MBClient) Knock(ctx context.Context, code, name, device string) (KnockR
 	clone.HTTP = &http.Client{Timeout: 130 * time.Second}
 	out, err := clone.do(ctx, http.MethodPost, "/api/v1/pairing/exchange", map[string]any{
 		"code": code, "name": name, "device": device,
-	}, false)
+	}, false, false)
 	if err != nil {
 		return KnockResult{}, err
 	}
@@ -165,7 +267,7 @@ func (c *MBClient) KnockWait(ctx context.Context, code, name, device string) (Kn
 // through as-is so the node never lags MB's report schema; MB
 // validates (Chinese text required, doing/narrative required).
 func (c *MBClient) Report(ctx context.Context, payload map[string]any) (map[string]any, error) {
-	return c.do(ctx, http.MethodPost, "/api/v1/report", payload, true)
+	return c.do(ctx, http.MethodPost, "/api/v1/report", payload, true, true)
 }
 
 // Heartbeat sends a sentinel/keepalive heartbeat for a task.
@@ -175,14 +277,14 @@ func (c *MBClient) Report(ctx context.Context, payload map[string]any) (map[stri
 func (c *MBClient) Heartbeat(ctx context.Context, taskID, phase, detail string, filesChanged int) (map[string]any, error) {
 	return c.do(ctx, http.MethodPost, "/api/v1/heartbeat", map[string]any{
 		"task_id": taskID, "phase": phase, "detail": detail, "files_changed": filesChanged,
-	}, true)
+	}, true, true)
 }
 
 // NodeStatus posts this node's registry status to MuseBridge
 // (POST /api/v1/node/status, Bearer auth). The node console page
 // merges it with the account list; stale nodes show offline.
 func (c *MBClient) NodeStatus(ctx context.Context, payload map[string]any) error {
-	_, err := c.do(ctx, http.MethodPost, "/api/v1/node/status", payload, true)
+	_, err := c.do(ctx, http.MethodPost, "/api/v1/node/status", payload, true, true)
 	return err
 }
 
@@ -191,14 +293,14 @@ func (c *MBClient) NodeStatus(ctx context.Context, payload map[string]any) error
 // as "onboarded" without this: a wrong/revoked key fails here. It
 // deliberately avoids /roots, which depends on 1MCP being up.
 func (c *MBClient) Verify(ctx context.Context) error {
-	_, err := c.do(ctx, http.MethodGet, "/api/v1/whoami", nil, true)
+	_, err := c.do(ctx, http.MethodGet, "/api/v1/whoami", nil, true, true)
 	return err
 }
 
 // ClaimJobs polls MB for jobs addressed to this node that are approved
 // and claimable. Pending-approval exec jobs are never returned.
 func (c *MBClient) ClaimJobs(ctx context.Context) ([]MeshJob, error) {
-	out, err := c.do(ctx, http.MethodPost, "/api/v1/node/jobs/claim", map[string]any{}, true)
+	out, err := c.do(ctx, http.MethodPost, "/api/v1/node/jobs/claim", map[string]any{}, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -213,18 +315,18 @@ func (c *MBClient) ClaimJobs(ctx context.Context) ([]MeshJob, error) {
 // JobResult reports a claimed job's outcome back to MB.
 func (c *MBClient) JobResult(ctx context.Context, id string, ok bool, result, errText string) error {
 	_, err := c.do(ctx, http.MethodPost, "/api/v1/node/jobs/"+url.PathEscape(id)+"/result",
-		map[string]any{"ok": ok, "result": result, "error": errText}, true)
+		map[string]any{"ok": ok, "result": result, "error": errText}, true, true)
 	return err
 }
 
 // SubmitMeshJob sends a task description or exec request to a peer node.
 func (c *MBClient) SubmitMeshJob(ctx context.Context, payload map[string]any) (map[string]any, error) {
-	return c.do(ctx, http.MethodPost, "/api/v1/mesh/submit", payload, true)
+	return c.do(ctx, http.MethodPost, "/api/v1/mesh/submit", payload, true, true)
 }
 
 // MeshJobStatus polls one job this node sent or received.
 func (c *MBClient) MeshJobStatus(ctx context.Context, id string) (map[string]any, error) {
-	return c.do(ctx, http.MethodGet, "/api/v1/mesh/jobs/"+url.PathEscape(id), nil, true)
+	return c.do(ctx, http.MethodGet, "/api/v1/mesh/jobs/"+url.PathEscape(id), nil, true, true)
 }
 
 // SendMeshFile uploads a local file to the MB spool for delivery to a
@@ -235,14 +337,12 @@ func (c *MBClient) SendMeshFile(ctx context.Context, to, path string) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
+		_ = f.Close()
 		return nil, err
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
+	_ = f.Close()
 	tok := ""
 	if c.Token != nil {
 		tok = c.Token()
@@ -251,28 +351,48 @@ func (c *MBClient) SendMeshFile(ctx context.Context, to, path string) (map[strin
 		return nil, fmt.Errorf("no access key stored yet: finish onboarding first")
 	}
 	q := url.Values{"to": {to}, "name": {pathBase(path)}, "sha256": {hex.EncodeToString(h.Sum(nil))}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.BaseURL+"/api/v1/mesh/send-file?"+q.Encode(), f)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", "application/octet-stream")
 	clone := *c
 	clone.HTTP = &http.Client{Timeout: 10 * time.Minute}
-	resp, err := clone.HTTP.Do(req)
-	if err != nil {
-		return nil, err
+	// 429 = concurrency slot refused before any spool write
+	// (protocol.md), so re-sending is safe. Reopen per attempt:
+	// the transport closes the request body file after each Do.
+	for attempt := 0; ; attempt++ {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			c.BaseURL+"/api/v1/mesh/send-file?"+q.Encode(), f)
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, err := clone.HTTP.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < c.retryLimit() {
+			if err := c.sleep(ctx, retryWait(attempt, resp.Header.Get("Retry-After"))); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		var out map[string]any
+		_ = json.Unmarshal(data, &out)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg, _ := out["error"].(string)
+			apiErr := &APIError{Status: resp.StatusCode, Message: msg}
+			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				apiErr.RetryAfter = d
+			}
+			return out, apiErr
+		}
+		return out, nil
 	}
-	defer func() { _ = resp.Body.Close() }()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	var out map[string]any
-	_ = json.Unmarshal(data, &out)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := out["error"].(string)
-		return out, &APIError{Status: resp.StatusCode, Message: msg}
-	}
-	return out, nil
 }
 
 func pathBase(p string) string {
@@ -292,22 +412,36 @@ func (c *MBClient) DownloadMeshFile(ctx context.Context, jobID string) (io.ReadC
 	if tok == "" {
 		return nil, fmt.Errorf("no access key stored yet")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		c.BaseURL+"/api/v1/mesh/files/"+url.PathEscape(jobID), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
 	clone := *c
 	clone.HTTP = &http.Client{Timeout: 10 * time.Minute}
-	resp, err := clone.HTTP.Do(req)
-	if err != nil {
-		return nil, err
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			c.BaseURL+"/api/v1/mesh/files/"+url.PathEscape(jobID), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := clone.HTTP.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < c.retryLimit() {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			if err := c.sleep(ctx, retryWait(attempt, resp.Header.Get("Retry-After"))); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			apiErr := &APIError{Status: resp.StatusCode, Message: strings.TrimSpace(string(data))}
+			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				apiErr.RetryAfter = d
+			}
+			return nil, apiErr
+		}
+		return resp.Body, nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-		return nil, &APIError{Status: resp.StatusCode, Message: strings.TrimSpace(string(data))}
-	}
-	return resp.Body, nil
 }

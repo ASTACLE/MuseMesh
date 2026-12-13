@@ -58,6 +58,7 @@ MuseBridge 改 `internal/gateway/` 对应接口，并在两边文档注明
 - [docs/cloud-agent-design.md](docs/cloud-agent-design.md)：设计定版
 - [docs/musemesh-research.md](docs/musemesh-research.md)：社区查证
 - [docs/protocol.md](docs/protocol.md)：与 MB 网关的协议 v1
+- [docs/release-signing.md](docs/release-signing.md)：自动更新清单格式与签名密钥保管
 
 ## 安全
 

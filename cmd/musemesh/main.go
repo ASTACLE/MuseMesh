@@ -233,6 +233,10 @@ func cmdUpdateCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	if cfg.UpdateManifestURL == "" || cfg.UpdatePubKey == "" {
+		fmt.Println("musemesh: auto-update not configured (update_manifest_url/update_pubkey empty): updates refused, current", musemesh.Version)
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	m, err := d.CheckUpdate(ctx)

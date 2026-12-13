@@ -5,16 +5,18 @@
 
 ## 短提示词（作者复制这一段给新 Muse）
 
-MuseBridge 账号页点「添加账号 / 发邀请」会生成短提示词，形如：
+MuseBridge 账号页点「添加账号 / 发邀请」会生成短提示词，
+原文形如（2026-12-13 与 MB 网关 `onboardSentence` 逐字核对；
+MB 配了仓库地址时「读仓库介绍页 ONBOARDING.md」换成
+「读 <仓库地址> 仓库里的 ONBOARDING.md」，其余不变）：
 
 ```text
-接入 MuseMesh：读仓库介绍页的 ONBOARDING.md，按它一条命令部署节点工具。
-邀请码：<MB 生成的邀请码，30 分钟有效、单次>
-启动后会弹安全对话框，我会填接入密钥，不要在聊天里问我要密钥，
-也不要把任何密钥、Link 密码写进聊天、记忆或日志。
-连上后向 MuseBridge 报计划验证，汇报连接结果；连不上如实报，
-不要假装通。
+接入 MuseMesh：读仓库介绍页 ONBOARDING.md，按它一条命令部署 MuseMesh 节点工具。邀请码 <MB 生成的邀请码>（敲门时用，30 分钟内有效）。启动后会弹安全对话框，我会填接入密钥，不要在聊天里问我要密钥或组网密码。连上后向 MuseBridge 报计划验证，汇报连接结果；只有要我点允许或填密钥时才停下来找我。
 ```
+
+收到这段的新 Muse 注意：连不上同样要如实报卡在哪一步、
+不要假装通（本文「连上验证」一节），这条不因提示词没写
+而免除。
 
 提示词里只有邀请码，**不带接入密钥、不带 Link 密码**。这两样只走
 Muse 自带安全对话框 / 安全输入，由作者本人填，Muse 本人不经手明文
@@ -55,7 +57,8 @@ echo <邀请码> | ./musemesh knock   # 邀请码走 stdin，等作者在 MB 点
 不要自己反复重试旧码）。批准返回里没有凭证、没有代码。
 
 子命令全集以 `./musemesh --help`（无参数运行打印 usage）为准；
-当前为 `run / knock / set-key / status / version`，均可带 `--home DIR`。
+当前为 `run / knock / set-key / status / install-service /
+update-check / version`，均可带 `--home DIR`。
 
 ### config.json 参数表
 
@@ -68,6 +71,9 @@ echo <邀请码> | ./musemesh knock   # 邀请码走 stdin，等作者在 MB 点
 | `mb_url` | 节点连 MB 的网关地址 | 默认 `http://127.0.0.1:18080`（本地 EasyTier 转发口） |
 | `listen` | 本地回环 API 地址 | 默认 `127.0.0.1:18081`，只许回环 |
 | `watch_dir` | 哨兵盯的项目目录 | 可后用本地 API `/watch` 改 |
+| `share_dir` | 远程文件夹/收文件的唯一授权目录 | 空 = 这两类任务在本节点拒绝 |
+| `update_manifest_url` | 自动更新清单地址（自己平台那份） | 空 = 拒绝更新；见 docs/release-signing.md |
+| `update_pubkey` | 钉住的 ed25519 发布公钥 base64 | 空 = 拒绝更新；从作者处拿并对指纹，不从清单服务器现拉 |
 | `task_id` | 当前任务编号 | 一般由汇报返回自动更新，不用手填 |
 | `heartbeat_sec` | 心跳间隔秒 | 默认 60 |
 | `sentinel_sec` | 哨兵扫描间隔秒 | 默认 20 |

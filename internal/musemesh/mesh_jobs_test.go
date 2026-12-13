@@ -139,6 +139,12 @@ func TestExecJobRunsAndCaps(t *testing.T) {
 }
 
 func TestUpdateVerifyApplyRollback(t *testing.T) {
+	// The fake binary is a shell script; it cannot exec on Windows,
+	// so stub the pre-swap version probe (real probe is exercised
+	// end-to-end with real binaries, see docs/release-signing.md).
+	oldProbe := probeNewBinary
+	probeNewBinary = func(context.Context, string, string) error { return nil }
+	t.Cleanup(func() { probeNewBinary = oldProbe })
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
