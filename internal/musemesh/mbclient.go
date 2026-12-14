@@ -357,10 +357,16 @@ func (c *MBClient) MeshJobStatus(ctx context.Context, id string) (map[string]any
 // MeshPeer is one row of the MB mesh roster (GET
 // /api/v1/mesh/peers): every account/node MB knows, so a sender
 // can pick a target by account_id, account name or node name
-// instead of guessing. Self marks the calling node.
+// instead of guessing. Name is the account name, NodeName the
+// node's own name (reported via node status; may equal Name).
+// Status is the account state: "active" normally, anything else
+// (e.g. "disabled") means the account is switched off, which is
+// not the same as merely offline. Self marks the calling node.
 type MeshPeer struct {
 	AccountID string `json:"account_id"`
 	Name      string `json:"name"`
+	NodeName  string `json:"node_name,omitempty"`
+	Status    string `json:"status,omitempty"`
 	Online    bool   `json:"online"`
 	VirtualIP string `json:"virtual_ip"`
 	NetworkUp bool   `json:"network_up"`
@@ -409,8 +415,12 @@ func (c *MBClient) MeshPeers(ctx context.Context) ([]MeshPeer, error) {
 }
 
 // FormatPeers renders the roster as a plain table for
-// `musemesh peers`: name, online state, virtual IP, account_id
-// (the unambiguous send-file target) and a self marker.
+// `musemesh peers`: name (with the node name appended when it
+// differs from the account name, since either works as a
+// send-file target), state, virtual IP, account_id (the
+// unambiguous target) and a self marker. A non-active status
+// shows as 已停用, never just 离线: a disabled account will not
+// come back by waiting, and the sender must know the difference.
 func FormatPeers(peers []MeshPeer) string {
 	if len(peers) == 0 {
 		return "（名单为空：MB 还没有任何节点）\n"
@@ -434,9 +444,15 @@ func FormatPeers(peers []MeshPeer) string {
 		}
 		return s
 	}
+	displayName := func(p MeshPeer) string {
+		if p.NodeName != "" && p.NodeName != p.Name {
+			return p.Name + "（节点 " + p.NodeName + "）"
+		}
+		return p.Name
+	}
 	nameW, ipW := width("NAME"), width("VIRTUAL_IP")
 	for _, p := range peers {
-		nameW = max(nameW, width(p.Name))
+		nameW = max(nameW, width(displayName(p)))
 		ipW = max(ipW, width(p.VirtualIP))
 	}
 	var b strings.Builder
@@ -446,11 +462,14 @@ func FormatPeers(peers []MeshPeer) string {
 		if p.Online {
 			online = "在线"
 		}
+		if p.Status != "" && p.Status != "active" {
+			online = "已停用"
+		}
 		self := ""
 		if p.Self {
 			self = "  * 本节点"
 		}
-		fmt.Fprintf(&b, "%s  %s  %s  %s%s\n", pad(p.Name, nameW), pad(online, 6), pad(p.VirtualIP, ipW), p.AccountID, self)
+		fmt.Fprintf(&b, "%s  %s  %s  %s%s\n", pad(displayName(p), nameW), pad(online, 6), pad(p.VirtualIP, ipW), p.AccountID, self)
 	}
 	return b.String()
 }

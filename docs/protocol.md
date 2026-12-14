@@ -121,19 +121,29 @@ Bearer 接入密钥鉴权（密钥经 v2 加密下发或 v1 安全对话框进�
 解析 + 名单接口，节点工具提供 `peers` 命令与本地转发。
 
 - `GET /api/v1/mesh/peers`（Bearer 鉴权）→
-  `{"peers":[{account_id, name, online, virtual_ip,
-  network_up, version, self}]}`，`self=true` 为调用节点自己。
-  节点工具：`musemesh peers` 打印名单（名/在线/虚拟 IP/
-  account_id/self 标记），优先问本地守护 `GET /peers`
-  （守护转发 MB），守护不在时用已存密钥直连 MB。旧 MB 无此
-  接口回 404，节点工具人话报错提示先升级 MuseBridge，
-  不把裸 404 甩给用户；升级前传文件只能填 `account_id`。
+  `{"peers":[{account_id, name, node_name, status, online,
+  virtual_ip, network_up, version, self}]}`，`name` 为账号名，
+  `node_name` 为节点名（节点经 `POST /api/v1/node/status` 的
+  `name` 字段上报，MB 注册表以此为准；节点不上报时注册表
+  节点名恒等于账号名，按节点名传文件会 404），`status` 为
+  账号状态（`active` 为正常，非 `active` 即已停用，与离线
+  不是一回事），`self=true` 为调用节点自己。
+  节点工具：`musemesh peers` 打印名单（名/状态/虚拟 IP/
+  account_id/self 标记；节点名与账号名不同时一并显示节点名，
+  `status` 非 `active` 明示「已停用」不只显示离线），优先问
+  本地守护 `GET /peers`（守护转发 MB），守护不在时用已存
+  密钥直连 MB。旧 MB 无此接口回 404，节点工具人话报错提示
+  先升级 MuseBridge，不把裸 404 甩给用户；升级前传文件
+  只能填 `account_id`。
 - 目标解析：`POST /api/v1/mesh/send-file` 的 `to` 与
   `POST /api/v1/mesh/submit` 的目标字段接受 `account_id`、
-  账号名、节点名三者；MB 先按 `account_id` 精确匹配，再按
-  账号名/节点名唯一匹配。无匹配或多义（重名）明确报错，
-  发送方先 `musemesh peers` 查名单、改填 `account_id`
-  （唯一无歧义）重试，不要猜。
+  账号名、节点名三者。MB 先按 `account_id` 精确匹配；未中
+  再把账号名与节点名合并成同一命名空间判定（不分先后、
+  不存在账号名优先）：字符串只对应一个账号/节点才算命中，
+  若同时撞上不同账号的账号名与节点名（或多个同名），回
+  409 多义报错，MB 不猜。无匹配同样明确报错。发送方先
+  `musemesh peers` 查名单、改填 `account_id`（唯一无歧义）
+  重试，不要猜。
 - 默认节点名防重名：`config.node_name` 为空时，节点工具在
   onboard/守护启动/敲门前生成 `主机名-<随机 4 位 hex>`
   并立即持久化到 config（重启、重敲复用同名）。裸主机名

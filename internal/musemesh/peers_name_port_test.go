@@ -323,3 +323,88 @@ func TestNetworkStartShiftsListenPortAndStatusReportsIt(t *testing.T) {
 		t.Fatalf("status JSON missing listen_port: %s", raw)
 	}
 }
+
+// Regression (independent re-review): postNodeStatus must report
+// name=<node name>. Without it MB's registry node name stays equal
+// to the account name and send-file by node name 404s for real.
+func TestPostNodeStatusReportsNodeName(t *testing.T) {
+	var statusBody map[string]any
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&statusBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+	defer srv.Close()
+
+	cfg := DefaultConfig()
+	cfg.NodeName = "htch-runtime-ab12"
+	cfg.MBURL = srv.URL
+	d, err := NewDaemon(t.TempDir(), cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SaveIdentity(Identity{AccessKey: "test-key"}); err != nil {
+		t.Fatal(err)
+	}
+	d.postNodeStatus(context.Background())
+	if gotPath != "/api/v1/node/status" {
+		t.Fatalf("status posted to %q", gotPath)
+	}
+	if statusBody["name"] != "htch-runtime-ab12" {
+		t.Fatalf("node status must carry name=node name, got %v", statusBody)
+	}
+}
+
+// Regression (independent re-review): MeshPeer must keep MB's
+// node_name/status fields, and FormatPeers must show the node name
+// when it differs from the account name and mark a non-active
+// account 已停用 instead of plain 离线.
+func TestMeshPeersNodeNameAndDisabledStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"peers": []map[string]any{
+			{"account_id": "acc-1", "name": "主号", "node_name": "htch-runtime-ab12", "status": "active", "online": true, "virtual_ip": "10.0.0.22", "self": true},
+			{"account_id": "acc-2", "name": "副账号", "node_name": "副账号", "status": "disabled", "online": false, "virtual_ip": "10.0.0.21", "self": false},
+			{"account_id": "acc-3", "name": "旧节点", "online": false, "virtual_ip": "10.0.0.23", "self": false},
+		}})
+	}))
+	defer srv.Close()
+	mb := NewMBClient(srv.URL, func() string { return "k" })
+	peers, err := mb.MeshPeers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 3 || peers[0].NodeName != "htch-runtime-ab12" || peers[0].Status != "active" ||
+		peers[1].NodeName != "副账号" || peers[1].Status != "disabled" {
+		t.Fatalf("node_name/status dropped in parse: %+v", peers)
+	}
+	// Daemon /peers forwarding re-marshals MeshPeer: fields survive.
+	raw, _ := json.Marshal(peers)
+	for _, want := range []string{`"node_name":"htch-runtime-ab12"`, `"status":"disabled"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("re-marshaled peers missing %s: %s", want, raw)
+		}
+	}
+
+	out := FormatPeers(peers)
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("want header + 3 rows:\n%s", out)
+	}
+	// Node name differs from account name: both shown, active+online.
+	if !strings.Contains(lines[1], "主号") || !strings.Contains(lines[1], "htch-runtime-ab12") ||
+		!strings.Contains(lines[1], "在线") || strings.Contains(lines[1], "已停用") {
+		t.Fatalf("self row wrong: %q", lines[1])
+	}
+	// Node name == account name: not duplicated; disabled is
+	// explicit, not just 离线.
+	if strings.Count(lines[2], "副账号") != 1 || !strings.Contains(lines[2], "已停用") ||
+		strings.Contains(lines[2], "离线") {
+		t.Fatalf("disabled row wrong: %q", lines[2])
+	}
+	// Old MB row without the new fields: plain 离线, no 已停用.
+	if !strings.Contains(lines[3], "旧节点") || !strings.Contains(lines[3], "离线") ||
+		strings.Contains(lines[3], "已停用") {
+		t.Fatalf("legacy row wrong: %q", lines[3])
+	}
+}

@@ -416,6 +416,9 @@ func (d *Daemon) heartbeatLoop(ctx context.Context) {
 }
 
 // postNodeStatus reports registry status to MB when a key is stored.
+// name carries the node name: MB's registry takes the node name from
+// here, and without it the registry name stays equal to the account
+// name, so send-file addressed by node name 404s on a real machine.
 func (d *Daemon) postNodeStatus(ctx context.Context) {
 	if !d.identity.Load().Ready() {
 		return
@@ -426,7 +429,7 @@ func (d *Daemon) postNodeStatus(ctx context.Context) {
 	nctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	err := d.mb.NodeStatus(nctx, map[string]any{
-		"version": Version, "virtual_ip": d.cfg.Network.VirtualIP,
+		"name": d.cfg.NodeName, "version": Version, "virtual_ip": d.cfg.Network.VirtualIP,
 		"network_up": d.net.Status().Running, "watch_dir": watchDir,
 		"task_id": taskID, "last_change": lastChange, "changes": changes,
 	})
