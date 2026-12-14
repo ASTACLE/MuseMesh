@@ -123,10 +123,14 @@ func (m *NetworkManager) Args() []string {
 	if port <= 0 {
 		port = defaultListenPort
 	}
-	return m.argsWithPeers(m.cfg.Peers, port)
+	mode := strings.ToLower(strings.TrimSpace(m.cfg.EgressMode))
+	if m.egress != nil {
+		mode = m.egress.mode // active plan wins over configured intent
+	}
+	return m.argsWithPeers(m.cfg.Peers, port, mode)
 }
 
-func (m *NetworkManager) argsWithPeers(peers []string, listenPort int) []string {
+func (m *NetworkManager) argsWithPeers(peers []string, listenPort int, egressMode string) []string {
 	n := m.cfg
 	args := []string{
 		"--console-log-level", "warn",
@@ -144,6 +148,18 @@ func (m *NetworkManager) argsWithPeers(peers []string, listenPort int) []string 
 		"--listeners", fmt.Sprintf("tcp://0.0.0.0:%d", listenPort),
 		"--listeners", fmt.Sprintf("udp://0.0.0.0:%d", listenPort),
 		"--port-forward", fmt.Sprintf("tcp://127.0.0.1:%d/%s:%d", n.ForwardPort, n.MBVirtualIP, n.MBPort),
+	}
+	if egressMode == "proxy" {
+		// Raw UDP cannot ride a CONNECT/SOCKS5 egress proxy, so UDP
+		// hole punching can never succeed here; left on, the core
+		// retries STUN/DNS/hole-punch forever and spams the daemon
+		// log (~145MB/day observed on the main node, 2026-12-14).
+		// TCP hole punching and relay paths are unaffected.
+		// Empty STUN server lists disable UDP and TCP STUN probing
+		// for the same reason (its DNS lookups were the remaining
+		// spam; empty-list form verified against a live core).
+		args = append(args, "--disable-udp-hole-punching", "true",
+			"--stun-servers", "--tcp-stun-servers")
 	}
 	if n.VirtualIP != "" {
 		args = append(args, "--ipv4", n.VirtualIP)
@@ -194,7 +210,7 @@ func (m *NetworkManager) Start(ctx context.Context) error {
 		m.lastErr = err.Error()
 		return err
 	}
-	cmd := exec.CommandContext(ctx, core, m.argsWithPeers(plan.peers, port)...)
+	cmd := exec.CommandContext(ctx, core, m.argsWithPeers(plan.peers, port, plan.mode)...)
 	procwin.Hide(cmd) // no console flash if ever run on Windows
 	cmd.Env = append(os.Environ(), "ET_NETWORK_SECRET="+secret)
 	cmd.Stdout = os.Stderr
@@ -301,7 +317,7 @@ func (m *NetworkManager) Status() NetworkStatus {
 		if port <= 0 {
 			port = defaultListenPort
 		}
-		st.Args = m.argsWithPeers(peers, port)
+		st.Args = m.argsWithPeers(peers, port, st.Egress)
 	}
 	return st
 }

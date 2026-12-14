@@ -4,6 +4,19 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.4.1 — 2026-12-14
+
+- 节点日志失控根因修复（主号节点实测 daemon.log 31MB、约
+  145MB/天增长）：代理出网（egress=proxy）的云端节点原始 UDP
+  出不去，easytier-core 仍不停重试 UDP 打洞/STUN/DNS 并逐次
+  WARN；现代理模式加 `--disable-udp-hole-punching true` 并以
+  空 STUN 列表关掉 UDP/TCP STUN 探测（TCP 打洞与中继不受
+  影响，直连模式保持原样）。任务领取轮询在 MB 离线时每 3 秒
+  记一行失败、且每次失败让组网核心再记一行转发错误，现失败
+  只记首次、重复计数每 5 分钟汇总一次、恢复记一行，轮询本身
+  失败退避（3 秒翻倍、上限 30 秒）。新增守门测试
+  log_spam_test.go。
+
 ## v0.4.0 — 2026-12-14
 
 - 节点内嵌哨兵多源信号（核心机制第 1 条）：有效 diff 内容感知

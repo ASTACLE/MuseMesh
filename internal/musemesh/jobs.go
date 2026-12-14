@@ -301,17 +301,85 @@ func runExecJob(ctx context.Context, job MeshJob, shareDir string) (string, erro
 	return text, nil
 }
 
+// failureLogGate rate-limits repeated failure logging: the first
+// failure of an outage logs immediately, repeats inside the interval
+// are only counted, the next log after the interval carries the
+// suppressed count, and recovery is reported once. Without it, a
+// 3-second poll against an offline MB wrote a log line forever
+// (main node, 2026-12-14).
+type failureLogGate struct {
+	interval   time.Duration
+	failing    bool
+	lastLogged time.Time
+	suppressed int
+}
+
+func (g *failureLogGate) failure(now time.Time) (log bool, suppressed int) {
+	if !g.failing {
+		g.failing = true
+		g.lastLogged = now
+		g.suppressed = 0
+		return true, 0
+	}
+	if now.Sub(g.lastLogged) >= g.interval {
+		suppressed = g.suppressed
+		g.suppressed = 0
+		g.lastLogged = now
+		return true, suppressed
+	}
+	g.suppressed++
+	return false, 0
+}
+
+func (g *failureLogGate) success() (recovered bool, suppressed int) {
+	if !g.failing {
+		return false, 0
+	}
+	g.failing = false
+	suppressed = g.suppressed
+	g.suppressed = 0
+	return true, suppressed
+}
+
+// claimPollWait is the delay before the next claim poll given the
+// count of consecutive failures: 3s normally, doubling while MB is
+// unreachable, capped at 30s so recovery is still noticed promptly.
+// Backing off matters beyond our own log: every failed claim makes
+// easytier-core log a port-forward ERROR of its own.
+func claimPollWait(consecutiveFailures int) time.Duration {
+	wait := 3 * time.Second
+	for i := 0; i < consecutiveFailures && wait < 30*time.Second; i++ {
+		wait *= 2
+	}
+	if wait > 30*time.Second {
+		wait = 30 * time.Second
+	}
+	return wait
+}
+
 // jobLoop polls MB for claimable jobs and executes them one at a time.
 func (d *Daemon) jobLoop(ctx context.Context) {
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+	claimLog := &failureLogGate{interval: 5 * time.Minute}
+	failures := 0
 	for {
 		if d.identity.Load().Ready() {
 			cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			jobs, err := d.mb.ClaimJobs(cctx)
 			cancel()
 			if err != nil {
-				d.log.Printf("musemesh: job claim failed: %v", err)
+				failures++
+				if log, suppressed := claimLog.failure(time.Now()); log {
+					if suppressed > 0 {
+						d.log.Printf("musemesh: job claim still failing (%d repeats suppressed): %v", suppressed, err)
+					} else {
+						d.log.Printf("musemesh: job claim failed: %v", err)
+					}
+				}
+			} else {
+				failures = 0
+				if recovered, suppressed := claimLog.success(); recovered {
+					d.log.Printf("musemesh: job claim recovered (%d repeats suppressed)", suppressed)
+				}
 			}
 			for _, job := range jobs {
 				result, jerr := d.executeJob(ctx, job)
@@ -326,10 +394,12 @@ func (d *Daemon) jobLoop(ctx context.Context) {
 				rcancel()
 			}
 		}
+		timer := time.NewTimer(claimPollWait(failures))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
