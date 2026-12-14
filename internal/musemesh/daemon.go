@@ -52,6 +52,7 @@ type Daemon struct {
 	verified   bool
 	verifyErr  string
 	knockMu    sync.Mutex
+	toolCalls  int64 // gateway proxy calls, sentinel tool-call signal
 }
 
 func NewDaemon(home string, cfg Config, logger *log.Logger) (*Daemon, error) {
@@ -340,37 +341,69 @@ func (d *Daemon) handleKnock(w http.ResponseWriter, r *http.Request) {
 // swallowed early changes) and reset whenever the watched dir changes
 // (diffing across directories would report fake changes).
 func (d *Daemon) sentinelLoop(ctx context.Context) {
-	var prev Snapshot
+	var prev RichSnapshot
 	prevDir := ""
+	var prevProc ProcTotals
+	var prevTools int64
 	poll := func() {
 		d.mu.Lock()
-		dir, taskID := d.watchDir, d.taskID
+		dir, taskID, tools := d.watchDir, d.taskID, d.toolCalls
 		d.mu.Unlock()
 		if dir == "" {
 			prev, prevDir = nil, ""
 			return
 		}
-		snap, truncated := TakeSnapshot(dir)
+		snap, truncated := TakeRichSnapshot(dir)
+		proc := MeasureChildWork(dir)
 		d.mu.Lock()
 		d.truncated = truncated
 		d.mu.Unlock()
 		if prev != nil && dir == prevDir {
-			if changed := Diff(prev, snap); len(changed) > 0 {
+			changed, diffLines := EffectiveDiff(prev, snap)
+			cpuDelta := proc.CPUMs - prevProc.CPUMs
+			if cpuDelta < 0 {
+				cpuDelta = 0
+			}
+			ioDelta := proc.IOBytes - prevProc.IOBytes
+			if ioDelta < 0 {
+				ioDelta = 0
+			}
+			toolDelta := int(tools - prevTools)
+			if toolDelta < 0 {
+				toolDelta = 0
+			}
+			// Report only measured evidence: effective diff, or
+			// real child compute/IO, or tool calls. Silence stays
+			// silence so MB can still detect a true stall.
+			if len(changed) > 0 || cpuDelta > 0 || ioDelta > 0 || toolDelta > 0 {
+				rel := make([]string, 0, len(changed))
+				for _, p := range changed {
+					if r, err := filepath.Rel(dir, p); err == nil {
+						rel = append(rel, r)
+					} else {
+						rel = append(rel, p)
+					}
+				}
 				d.mu.Lock()
-				d.lastChange = time.Now()
-				d.changes += len(changed)
+				if len(changed) > 0 {
+					d.lastChange = time.Now()
+					d.changes += len(changed)
+				}
 				d.mu.Unlock()
 				if taskID != "" {
 					detail := SentinelDetail(dir, changed)
+					if len(changed) == 0 {
+						detail = "本地子进程在干活（CPU/IO 有增量）"
+					}
 					hctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-					if _, err := d.mb.Heartbeat(hctx, taskID, "local-work", detail, len(changed)); err != nil {
+					if _, err := d.mb.HeartbeatSignals(hctx, taskID, detail, rel, diffLines, cpuDelta, ioDelta, toolDelta); err != nil {
 						d.log.Printf("musemesh: sentinel heartbeat failed: %v", err)
 					}
 					cancel()
 				}
 			}
 		}
-		prev, prevDir = snap, dir
+		prev, prevDir, prevProc, prevTools = snap, dir, proc, tools
 	}
 	poll()
 	ticker := time.NewTicker(time.Duration(d.cfg.SentinelSec) * time.Second)

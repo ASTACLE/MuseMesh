@@ -4,6 +4,14 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.4.0 — 2026-12-14
+
+- 节点内嵌哨兵多源信号（核心机制第 1 条）：有效 diff 内容感知
+  （注释/空白-only 改动、临时/日志/缓存 churn 不算进展）+
+  子进程 CPU/IO 增量（Linux /proc 按工作目录归属）+ 网关工具
+  调用增量，一并上报 MB 心跳；测不到的（单进程网络字节）不报
+  不造假。独立哨兵脚本 mb_sentinel.py 退役，统一用节点内嵌哨兵。
+
 ## v0.3.3 — 2026-12-14
 
 - 本地网关代理（主号通道迁移 MuseMesh）：守护本地 API 新增

@@ -347,6 +347,19 @@ func (c *MBClient) Heartbeat(ctx context.Context, taskID, phase, detail string, 
 	}, true, true)
 }
 
+// HeartbeatSignals sends one multi-source sentinel batch (item 1):
+// effective changed paths, diff lines, child CPU/IO deltas and
+// tool-call increments. Zero fields are omitted by MB judgement —
+// an all-zero batch moves no clock there.
+func (c *MBClient) HeartbeatSignals(ctx context.Context, taskID, detail string, changedPaths []string, diffLines int, cpuMs, ioBytes int64, toolDelta int) (map[string]any, error) {
+	return c.do(ctx, http.MethodPost, "/api/v1/heartbeat", map[string]any{
+		"task_id": taskID, "phase": "local-work", "detail": detail,
+		"files_changed": len(changedPaths), "changed_paths": changedPaths,
+		"diff_lines": diffLines, "child_cpu_ms": cpuMs, "child_io_bytes": ioBytes,
+		"tool_calls_delta": toolDelta,
+	}, true, true)
+}
+
 // NodeStatus posts this node's registry status to MuseBridge
 // (POST /api/v1/node/status, Bearer auth). The node console page
 // merges it with the account list; stale nodes show offline.

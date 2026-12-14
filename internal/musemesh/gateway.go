@@ -109,6 +109,9 @@ func (d *Daemon) handleGateway(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
+	d.mu.Lock()
+	d.toolCalls++
+	d.mu.Unlock()
 	status, data, err := d.mb.GatewayProxy(ctx, method, req.Path, req.Body)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
