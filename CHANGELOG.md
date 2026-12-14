@@ -4,6 +4,24 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.3.3 — 2026-12-14
+
+- 本地网关代理（主号通道迁移 MuseMesh）：守护本地 API 新增
+  `POST /gateway {method,path,body}`，本机 Muse 经节点身份调
+  MuseBridge 网关 API（roots/list/read/write/mkdir/search/exec/
+  report/watchdog 等），接入密钥由守护从加密身份附上、永不
+  离开守护、不回显不记日志；仅回环调用、路径白名单
+  `/api/v1/` 前缀（拒 `/local/` 等管理面、绝对 URL、反斜杠、
+  点段穿越含百分号编码）、方法只许 GET/POST；MB 状态码与
+  JSON 原样透传（含汇报闸门 403），传输失败回 502。不再需要
+  把原始令牌文件交给 agent 侧 helper。
+- 出网 auto 探针根因修复：云端出网拦截方会接受 TCP 拨号再
+  主动发横幅拒绝，旧探针只看拨通就误判直连可用，节点
+  EasyTier 握手被拦截打死、转发口死、守护只能靠旧转发通
+  MB（主号真机实证）。新探针拨通后先听 600ms：真 EasyTier
+  对端等客户端先握手、保持沉默；主动发字节或立刻断开的
+  判定为拦截方，auto 改走出网代理。
+
 ## v0.3.2 — 2026-12-14
 
 - 文件互传目标根治（节点侧；MB 侧目标解析同步修）：新增

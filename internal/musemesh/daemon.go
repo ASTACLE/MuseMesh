@@ -26,6 +26,8 @@ import (
 //	POST /report    forward a report payload to MuseBridge
 //	POST /watch     {dir, task_id} set sentinel target
 //	POST /knock     {code} pairing exchange (blocks until MB decides)
+//	POST /gateway   {method,path,body} proxy one /api/v1/... call
+//	                under this node's identity (see gateway.go)
 type Daemon struct {
 	home  string
 	cfg   Config
@@ -174,6 +176,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	mux.HandleFunc("/exec-request", d.handleMeshSubmit("exec"))
 	mux.HandleFunc("/inbox", d.handleInbox)
 	mux.HandleFunc("/job", d.handleJobStatus)
+	mux.HandleFunc("/gateway", d.handleGateway)
 	srv := &http.Server{Addr: d.cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

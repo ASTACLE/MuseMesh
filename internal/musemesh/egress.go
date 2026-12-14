@@ -24,6 +24,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -150,8 +151,16 @@ func planEgress(ctx context.Context, cfg NetworkConfig) (*egressPlan, error) {
 	return plan, nil
 }
 
-// anyDirectReachable probes tcp peers with a short dial. A peer that
-// accepts TCP is reachable enough; EasyTier handshake is its job.
+// anyDirectReachable probes tcp peers with a short dial. Accepting
+// TCP is NOT enough: a cloud egress interceptor also accepts the
+// dial, then answers with its own banner/refusal, and easytier-core
+// dies on the handshake ("body too long") while auto mode believes
+// direct works (observed on the main account's cloud node,
+// 2026-12-14: node ET forward dead, daemon only reachable through
+// a legacy forward). A real EasyTier peer says nothing until the
+// client handshakes, so: dial, then listen briefly. Unsolicited
+// bytes (or an immediate close) mean an interceptor, not a peer;
+// silence means direct is plausibly real.
 func anyDirectReachable(ctx context.Context, peers []string) bool {
 	d := net.Dialer{Timeout: 1500 * time.Millisecond}
 	for _, peer := range peers {
@@ -160,12 +169,30 @@ func anyDirectReachable(ctx context.Context, peers []string) bool {
 			continue
 		}
 		conn, err := d.DialContext(ctx, "tcp", hostport)
-		if err == nil {
-			_ = conn.Close()
+		if err != nil {
+			continue
+		}
+		silent := peerStaysSilent(conn)
+		_ = conn.Close()
+		if silent {
 			return true
 		}
 	}
 	return false
+}
+
+// peerStaysSilent reports whether the far end sends nothing within
+// the probe window. Any byte, EOF or reset is an interceptor (or a
+// non-EasyTier service); only a read timeout counts as silent.
+func peerStaysSilent(conn net.Conn) bool {
+	_ = conn.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
+	buf := make([]byte, 1)
+	_, err := conn.Read(buf)
+	if err == nil {
+		return false // unsolicited banner: interceptor
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // peerForwarder is one loopback listener forwarding to one real peer

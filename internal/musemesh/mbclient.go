@@ -230,6 +230,48 @@ func (c *MBClient) doBytes(ctx context.Context, method, path string, body any, a
 	}
 }
 
+// GatewayProxy forwards one raw gateway API call under this node's
+// identity for the daemon's loopback /gateway endpoint. Unlike do(),
+// a non-2xx MB answer is returned as (status, body, nil): the local
+// caller must see the real refusal (report gate 403, approval, ...)
+// verbatim. Only transport failure / missing key is an error. The
+// access key is attached here and never returned or logged. No 429
+// auto-retry: a generic proxied write/exec must not be silently
+// re-sent by the node; the caller decides.
+func (c *MBClient) GatewayProxy(ctx context.Context, method, path string, body json.RawMessage) (int, []byte, error) {
+	tok := ""
+	if c.Token != nil {
+		tok = c.Token()
+	}
+	if tok == "" {
+		return 0, nil, fmt.Errorf("no access key stored yet: finish onboarding first")
+	}
+	var reader io.Reader
+	if len(body) > 0 && string(body) != "null" {
+		reader = bytes.NewReader(body)
+	}
+	clone := *c
+	clone.HTTP = &http.Client{Timeout: 120 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reader)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if reader != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := clone.HTTP.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, gatewayMaxBody))
+	if err != nil {
+		return 0, nil, err
+	}
+	return resp.StatusCode, data, nil
+}
+
 // Health checks gateway reachability (no auth, no secrets exposed).
 func (c *MBClient) Health(ctx context.Context) (map[string]any, error) {
 	return c.do(ctx, http.MethodGet, "/api/v1/health", nil, false, true)
