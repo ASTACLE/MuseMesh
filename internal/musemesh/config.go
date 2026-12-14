@@ -72,12 +72,16 @@ type Config struct {
 	// UpdateManifestURL, when set, is polled for a signed update
 	// manifest. UpdatePubKey is the base64 ed25519 public key that
 	// must have signed it; without a key updates are refused.
-	UpdateManifestURL string        `json:"update_manifest_url"`
-	UpdatePubKey      string        `json:"update_pubkey"`
-	TaskID            string        `json:"task_id"`
-	HeartbeatSec      int           `json:"heartbeat_sec"`
-	SentinelSec       int           `json:"sentinel_sec"`
-	Network           NetworkConfig `json:"network"`
+	UpdateManifestURL string `json:"update_manifest_url"`
+	UpdatePubKey      string `json:"update_pubkey"`
+	// MBSignPubKeys overrides the built-in pinned MuseBridge
+	// bundle-signing public keys (base64 ed25519, active+backup).
+	// For a different/self-hosted MuseBridge; empty = use pin.
+	MBSignPubKeys []string      `json:"mb_sign_pubkeys,omitempty"`
+	TaskID        string        `json:"task_id"`
+	HeartbeatSec  int           `json:"heartbeat_sec"`
+	SentinelSec   int           `json:"sentinel_sec"`
+	Network       NetworkConfig `json:"network"`
 }
 
 // DefaultConfig returns parameterized defaults. MBURL points at the

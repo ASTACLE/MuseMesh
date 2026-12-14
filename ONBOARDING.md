@@ -95,8 +95,9 @@ install-service / update-check / version`，均可带 `--home DIR`。
 | `listen` | 本地回环 API 地址 | 默认 `127.0.0.1:18081`，只许回环 |
 | `watch_dir` | 哨兵盯的项目目录 | 可后用本地 API `/watch` 改 |
 | `share_dir` | 远程文件夹/收文件的唯一授权目录 | 空 = 这两类任务在本节点拒绝 |
-| `update_manifest_url` | 自动更新清单地址（自己平台那份） | 空 = 拒绝更新；见 docs/release-signing.md |
-| `update_pubkey` | 钉住的 ed25519 发布公钥 base64 | 空 = 拒绝更新；从作者处拿并对指纹，不从清单服务器现拉 |
+| `update_manifest_url` | 自动更新清单地址（自己平台那份） | 空 = 用默认发布清单；`off` = 关自动更新；见 docs/release-signing.md |
+| `update_pubkey` | 钉住的 ed25519 发布公钥 base64 | 空 = 用二进制内置钉扎公钥；自建发布才填自己的并对指纹，不从清单服务器现拉 |
+| `mb_sign_pubkeys` | MB 下发签名公钥列表 base64（主+备） | 空 = 用二进制内置钉扎；自建/他人 MB 才填，敲门前节点打印指纹供比对 |
 | `task_id` | 当前任务编号 | 一般由汇报返回自动更新，不用手填 |
 | `heartbeat_sec` | 心跳间隔秒 | 默认 60 |
 | `sentinel_sec` | 哨兵扫描间隔秒 | 默认 20 |
@@ -150,11 +151,15 @@ MuseBridge 点批准后，MB 把配置包加密封给节点公钥下发，只有
 ## 升级（自动更新现状与手动路径）
 
 自动更新链路已实现且**不依赖接入状态**：未 onboarded（没密钥、
-没组网配置）也能 `update-check`、守护也能跑更新循环。但真发布
-签名密钥尚未定版（保管方案等作者定，docs/release-signing.md），
-节点配置里 `update_manifest_url` / `update_pubkey` 为空时更新
-一律拒绝并如实报告——**不要假装自动更新已启用**，装了旧版的
-节点不会自己升上来。
+没组网配置）也能 `update-check`、守护也能跑更新循环。v0.5.0 起
+发布签名钥与 MB 下发签名钥分离定版（docs/release-signing.md）：
+更新公钥钉入二进制，清单地址默认指向本仓 Releases 的签名
+清单，节点验签 + 防降级后才替换，首启自检不过回滚 `.old`。
+`update_manifest_url` 填 `off` 可关；无信任公钥时更新拒绝并
+如实报告，不静默升级。注意升级顺序：**先升 MuseBridge，
+再升节点到 v0.5.0**——新节点强制验下发包签名，旧 MB 的
+无签名包会被拒绝（已接入节点日常运行不受影响，只有重新
+敲门 onboard 时才验签）。
 
 手动升级（当前副账号升新版就走这条）：从仓库 Releases 重新
 下载新版单文件（核对 SHA256SUMS），停守护，用新文件替换旧

@@ -380,8 +380,8 @@ func cmdUpdateCheck(args []string) error {
 	}
 	// Standalone check: must work before onboarding (no identity,
 	// no network assignment yet) so a stuck node can still update.
-	if cfg.UpdateManifestURL == "" || cfg.UpdatePubKey == "" {
-		fmt.Println("musemesh: auto-update not configured (update_manifest_url/update_pubkey empty): updates refused, current", musemesh.Version)
+	if cfg.UpdateManifestURL == "off" {
+		fmt.Println("musemesh: auto-update disabled by config (update_manifest_url=off), current", musemesh.Version)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

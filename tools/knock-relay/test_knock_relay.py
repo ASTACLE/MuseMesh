@@ -26,6 +26,7 @@ class FakeMB(BaseHTTPRequestHandler):
         seen["path"] = self.path
         seen["body"] = body
         seen["xff"] = self.headers.get("X-Forwarded-For")
+        seen["relay"] = self.headers.get("X-MuseMesh-Knock-Relay")
         if body == b"slow":
             time.sleep(2)
         payload = b'{"ok":true}'
@@ -129,6 +130,7 @@ def main():
     assert seen["body"] == b'{"code":"x"}'
     assert seen["socks_target"] == ("10.0.0.1", 18080), seen["socks_target"]
     assert seen["xff"] == "203.0.113.9"  # last XFF entry (Caddy-appended)
+    assert seen["relay"] == "osaka"  # source identifier for MB rate bucketing
 
     # MB 408 (still waiting for approval) passes through for client retry.
     assert call("POST", PATH, b"wait")[0] == 408

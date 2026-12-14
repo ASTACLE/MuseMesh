@@ -1,10 +1,13 @@
 # 自动更新发布清单与签名密钥
 
-节点工具自动更新的发布侧规范：清单格式、签名方式、公钥配置与
-轮换、真发布签名密钥的生成与保管方案。**真密钥尚未生成**——
-保管方案等作者拍板（见「待作者定」），在此之前节点配置里
-`update_manifest_url` / `update_pubkey` 留空，更新一律拒绝并
-如实报告（`musemesh update-check` 明说未配置），不会静默升级。
+节点工具自动更新的发布侧规范：清单格式、签名方式、公钥钉扎与
+轮换、发布签名密钥的生成/保管/导出/恢复（2026-12-14 定版）。
+
+**与 MB 下发签名钥分离**（不共用）：下发钥在 MB 上常在线签名，
+更新钥能签代码——共用等于 MB 被攻破即可给所有节点推恶意
+更新。两把钥独立生成、独立钉扎（节点 `pinned.go`）、签名
+字节带不同域前缀（`musemesh-pairing-v2-bundle` vs
+`musemesh-update-manifest-v2`），互不能冒充。
 
 ## 发布清单格式（manifest）
 
@@ -12,9 +15,11 @@
 
 ```json
 {
-  "version": "v0.1.1",
-  "url": "https://github.com/ASTACLE/MuseMesh/releases/download/v0.1.1/musemesh-v0.1.1-linux-amd64",
+  "version": "v0.5.0",
+  "url": "https://github.com/ASTACLE/MuseMesh/releases/download/v0.5.0/musemesh-v0.5.0-linux-amd64",
   "sha256": "<二进制文件 SHA256，小写 hex，64 字符>",
+  "key_id": "<签名公钥指纹 sha256 前 8 字节 hex>",
+  "issued_at": 1765684800,
   "signature": "<base64 ed25519 签名，见下>"
 }
 ```
@@ -24,7 +29,9 @@
 | `version` | 目标版本，与发布时 `version.txt` 一致（带 `v` 前缀）；节点只接受比当前版本新的，降级/重放拒绝 |
 | `url` | 二进制下载地址；必须 https（http 只许回环，供本地测试） |
 | `sha256` | 二进制 SHA256 小写 hex；下载后逐字节校验，不符丢弃 |
-| `signature` | ed25519 签名 base64，签名字节 = `version + "\n" + sha256小写 + "\n" + url`（UTF-8，无尾随换行） |
+| `key_id` | 签名公钥指纹；节点只认钉扎/配置里有的 key_id |
+| `issued_at` | 签发时间 unix 秒，进签名覆盖 |
+| `signature` | ed25519 签名 base64，v2 签名字节 = `musemesh-update-manifest-v2\nversion\nsha256小写\nurl\nkey_id\nissued_at`（UTF-8，无尾随换行）。旧清单（无 key_id/issued_at，签 `version\nsha256\nurl`）节点仍兼容验签，新发布一律签 v2 |
 
 未知字段节点忽略且不信任；要加字段先改签名覆盖范围再发，
 不能靠未签名元数据做决定。清单文件建议随 GitHub Release
@@ -40,8 +47,10 @@ assets 结构并同步改验签。
 `cooled`）防升级/回滚死循环：
 
 1. 拉清单（`update_manifest_url`，https 或回环 http）；
-2. 用配置钉住的公钥验 ed25519 签名，版本须比当前新、未被
-   冷却、未已应用；
+2. 用钉扎/配置的公钥验 ed25519 签名（key_id 必须在信任集
+   内），版本须比当前新、未被冷却、未已应用，且不低于本机
+   见过的最高已验签版本（`update-state.json`
+   `highest_seen_version`，防旧签名清单重放降级）；
 3. 下载二进制（上限 512 MiB），SHA256 与清单对账；
 4. **替换前自检**：直接运行下载的二进制 `version`，必须能
    启动且自报版本与清单一致（错架构/损坏在此被拒，旧版
@@ -64,60 +73,73 @@ assets 结构并同步改验签。
 到 `.old` 并冷却。单测覆盖验签/探针拒绝/URL 校验/版本
 对账（`internal/musemesh/retry_update_test.go`）。
 
-## 公钥配置与轮换
+## 公钥钉扎与轮换
 
-- 配置路径：节点状态目录 `config.json` 的 `update_pubkey`
-  （base64 的 32 字节 ed25519 公钥）与 `update_manifest_url`。
-  任一为空 = 拒绝更新。公钥不是秘密，可随接入配置下发；
-  但必须从可信渠道拿到（作者本人给/仓库文档公布指纹对账），
-  不能从清单服务器现拉——那等于没钉。
-- 指纹：公钥 SHA256 前 8 字节 hex，签名工具生成/签名时打印，
-  发布与配置时对账用。
-- 轮换（当前实现是单公钥钉住，如实说明限制）：先把新公钥
-  更新到每个节点配置（或随一次手动部署带下去），确认全部
-  节点换完，再用新私钥签清单；旧私钥随即退役销毁。顺序反
-  了节点会验签失败拒绝更新（安全但停更）。多公钥并行信任
-  （新旧双签过渡）未实现，需要时再扩 `update_pubkey` 为列表。
+- 更新公钥钉入节点二进制（`internal/musemesh/pinned.go`
+  `PinnedUpdatePubKey`），清单地址默认
+  `https://github.com/ASTACLE/MuseMesh/releases/latest/download/manifest-<os>-<arch>.json`
+  （`update_manifest_url` 可改，填 `off` 关自动更新）。
+  配置 `update_pubkey` 与钉扎钥并行信任（轮换重叠期两把都
+  认）。公钥不是秘密，但必须从可信渠道对指纹，不能从清单
+  服务器现拉——那等于没钉。
+- 指纹：公钥 SHA256 前 8 字节 hex（即 `key_id`），MB
+  `/local/v1/signing-keys` 与签名工具都打印，发布/配置时对账。
+- 轮换：生成新钥对 → 新公钥随一版节点工具发布钉入（或先
+  写进各节点配置 `update_pubkey`）→ 确认节点都认新钥后用
+  新私钥签清单 → 旧私钥退役销毁。顺序反了节点验签失败
+  拒绝更新（安全但停更）。
 
-## 待作者定：真发布签名密钥生成与保管
+## 真密钥生成、保管、导出与恢复（定版）
 
-生成工具已备好（随仓库走，不进节点二进制）：
+生成：MB 首次启动自动生成更新钥对（与下发主/备钥一起），
+私钥 AES-256-GCM 加密存 MB 数据目录（本机主钥 0600），公钥
+经 `/local/v1/signing-keys` 查看并钉入节点发布。私钥明文
+永不进聊天/仓库/日志，汇报只报公钥指纹。
 
-```sh
-go run tools/sign-manifest.go keygen -out <私钥路径>   # 拒绝覆盖，0600，打印公钥+指纹
-go run tools/sign-manifest.go sign -key <私钥路径> -version vX.Y.Z \
-    -url <下载地址> -file <二进制> > manifest-<os>-<arch>.json
-```
+保管与离线化（作者照此做一次）：
 
-私钥文件格式：一行 base64（64 字节 ed25519 私钥，签名时也
-接受 32 字节种子）。只从文件读，不进 argv/日志/聊天/仓库。
+1. 在 MB 本地接口导出加密备份：
+   `POST /local/v1/signing-keys {"action":"export","which":"update","passphrase":"<至少12字口令>"}`
+   返回 `musemesh-key-export-v1` JSON（PBKDF2-HMAC-SHA256
+   60 万轮 + AES-256-GCM，口令不随文件走）。把文件存进密码
+   管理器（口令另存或用密码管理器生成）。下发主钥同理
+   `which:"bundle"` 建议一并导出备份。
+2. 导出确认后可把更新私钥移出 MB：
+   `{"action":"remove-update-private"}` 只删私钥、保留公钥；
+   此后 MB 不能再签清单，发布签名走离线工具（见下）。
+   没导出就删 = 无法再签更新（节点停更不影响运行），
+   接口与本文都明说，不假装可恢复。
+3. 发布签名（离线）：先恢复私钥文件再签：
+   ```sh
+   go run tools/sign-manifest.go import -in musemesh-update-key.json -out /path/to/release.key
+   go run tools/sign-manifest.go sign -key /path/to/release.key \
+       -version vX.Y.Z -url <下载地址> -file <二进制> > manifest-<os>-<arch>.json
+   ```
+   口令经 stdin 或 `MUSEMESH_KEY_PASSPHRASE` 输入，不进 argv。
+   签完清单随 GitHub Release 发布；私钥文件用后删除或回
+   密码管理器。MB 内私钥还在时也可用
+   `{"action":"sign-manifest","version":...,"url":...,"sha256":...}`
+   本地签名（仅 /local/ 回环+大阪成员+会话令牌可达）。
+4. 恢复到 MB：`{"action":"import","export":{...导出文件内容...},"passphrase":"..."}`
+   ；更新钥导入必须与已钉公钥同 key_id，MB 拒绝静默换信任根。
+   下发钥导入即成为当前签名主钥（灾难恢复路径）。
+5. 工具侧同格式：`sign-manifest.go export/import` 与 MB 导出
+   互通，MB 导出可在离线机恢复，反之亦然。
 
-保管方案三选一（等作者定，定前不生成长期私钥）：
+丢失：导出文件和 MB 内私钥都丢 = 无法再签新清单，节点停更；
+按轮换流程生成新钥、钉入新版节点后恢复。泄露：立即停发
+清单、按轮换换钥，检查各节点版本/`.old` 有无异常升级；
+泄露期间签出的清单不可信，可疑版本手动回滚 `.old` 并
+吊销该节点身份重接入。
 
-1. **作者电脑本地 + 密码管理器备份（推荐）**：在作者电脑
-   生成，私钥文件放本机受保护目录，另存一份进密码管理器/
-   离线备份；每次发布在本地签名后把清单传 GitHub Release。
-   私钥不进任何云端 CI，泄露面最小；代价是发布多一步手动
-   签名（一条命令）。
-2. GitHub Actions secret：CI 自动签名发布，省事；但私钥进
-   云端，仓库/CI 被攻破即可签恶意更新推给所有节点，与
-   「签名防同源替换」的初衷打折。
-3. 作者电脑生成、只在发布时临时注入 CI：介于两者之间，
-   操作最繁。
+## 真启用清单
 
-丢失：无法再签新清单，节点停更（不影响运行）；按轮换流程
-生成新密钥对、更新各节点公钥后恢复。泄露：立即停发清单、
-按轮换换钥，并检查各节点 `.old`/版本有无异常升级；泄露
-期间签出的清单不可信，节点若已升到可疑版本手动回滚
-`.old` 并吊销该节点身份重接入。
-
-## 真启用前置清单（作者定方案后照此走）
-
-1. 作者选保管方案，生成真密钥对，记下公钥指纹；
-2. 发布一版时本地签两份平台清单，随 Release 一起传；
-3. 各节点 `config.json` 填 `update_manifest_url`（自己平台
-   清单的 https 地址）与 `update_pubkey`，对指纹；
-4. 先在一台节点 `musemesh update-check` 验签通过，再观察
-   一次真实升级+首启自检，全程看日志；
-5. 确认无误再给其余节点开。更新范围以首次部署批准为准，
-   新版若新增权限必须重新弹卡，不靠自动更新偷渡。
+1. MB 升级后首次启动生成钥，查 `/local/v1/signing-keys`
+   记下下发主/备与更新钥指纹；
+2. 公钥钉入节点工具发布（`pinned.go`），发布说明报指纹；
+3. 本地签两份平台清单随 Release 发布；
+4. 先在一台节点 `musemesh update-check` 验签通过，观察一次
+   真实升级 + 首启自检（日志），确认无误再让其余节点跟；
+5. 作者导出加密备份进密码管理器，决定是否把更新私钥移出 MB。
+   更新范围以首次部署批准为准，新版若新增权限必须重新弹卡，
+   不靠自动更新偷渡。

@@ -287,7 +287,12 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Type": self.headers.get(
                 "Content-Type", "application/json"
             ),
+            # Real client for MB's per-source knock rate bucket.
+            # MB trusts this only because the direct source is this
+            # relay's Link member address; the marker header names
+            # the relay hop explicitly for audit/debugging.
             "X-Forwarded-For": client_ip,
+            "X-MuseMesh-Knock-Relay": "osaka",
             "Connection": "close",
         }
         conn = SocksHTTPConnection(

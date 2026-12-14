@@ -23,10 +23,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +37,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -194,8 +197,85 @@ type knockV2Response struct {
 	EphemeralPubKey string `json:"ephemeral_pubkey"`
 	Nonce           string `json:"nonce"`
 	Ciphertext      string `json:"ciphertext"`
-	Error           string `json:"error"`
-	Code            string `json:"code"`
+	// Signature envelope: verified against the pinned MB bundle
+	// keys BEFORE decryptBundle runs. Absent = old MB or a forged
+	// bundle; both are refused (upgrade MuseBridge first).
+	KeyID       string `json:"key_id"`
+	IssuedAt    int64  `json:"issued_at"`
+	BundleNonce string `json:"bundle_nonce"`
+	Signature   string `json:"signature"`
+	Error       string `json:"error"`
+	Code        string `json:"code"`
+}
+
+// bundleSignDomain / bundleSignedBytes must match MuseBridge
+// signing.go byte for byte.
+const bundleSignDomain = "musemesh-pairing-v2-bundle"
+
+// Bundle replay window: MB allows re-fetching the identical
+// bundle for 10 minutes (lost-response safety), so the node
+// accepts issued_at up to 15 minutes old and 5 minutes of clock
+// skew into the future. Older = replay, refused.
+const (
+	bundleMaxAge  = 15 * time.Minute
+	bundleMaxSkew = 5 * time.Minute
+)
+
+// verifyBundleSignature checks the MB signature over the sealed
+// bundle. It runs before decryption: a forged bundle (compromised
+// knock relay, MITM) is rejected without touching the plaintext
+// path, and nothing is persisted by the caller on failure.
+func verifyBundleSignature(resp knockV2Response, code string, nodePub []byte, keys map[string]ed25519.PublicKey, now time.Time) error {
+	if len(keys) == 0 {
+		return errors.New("no MuseBridge signing key pinned (built-in pin empty and config mb_sign_pubkeys unset); refusing unsigned-trust onboarding — set mb_sign_pubkeys from MuseBridge 设置/签名密钥 or upgrade the node tool")
+	}
+	if resp.Signature == "" || resp.KeyID == "" || resp.BundleNonce == "" || resp.IssuedAt == 0 {
+		return errors.New("pairing bundle is unsigned (old MuseBridge or forged bundle); refusing — upgrade MuseBridge first, then re-knock")
+	}
+	pub, ok := keys[resp.KeyID]
+	if !ok {
+		return fmt.Errorf("pairing bundle signed by unknown key %s (pinned: %s); refusing — if MuseBridge rotated keys, upgrade the node tool or update mb_sign_pubkeys", resp.KeyID, pinnedFingerprints(keys))
+	}
+	issued := time.Unix(resp.IssuedAt, 0)
+	if now.Sub(issued) > bundleMaxAge || issued.Sub(now) > bundleMaxSkew {
+		return fmt.Errorf("pairing bundle issued_at %s outside the replay window; refusing (re-knock for a fresh bundle)", issued.Format(time.RFC3339))
+	}
+	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(resp.Signature))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return errors.New("pairing bundle signature malformed; refusing")
+	}
+	codeHash := sha256.Sum256([]byte(NormalizeInviteCode(code)))
+	msg := []byte(strings.Join([]string{
+		bundleSignDomain,
+		resp.KeyID,
+		strconv.FormatInt(resp.IssuedAt, 10),
+		resp.BundleNonce,
+		resp.EphemeralPubKey,
+		resp.Nonce,
+		resp.Ciphertext,
+		hex.EncodeToString(codeHash[:]),
+		base64.StdEncoding.EncodeToString(nodePub),
+	}, "\n"))
+	if !ed25519.Verify(pub, msg, sig) {
+		return errors.New("pairing bundle signature verification failed (forged or tampered bundle); nothing stored")
+	}
+	return nil
+}
+
+func pinnedFingerprints(keys map[string]ed25519.PublicKey) string {
+	ids := make([]string, 0, len(keys))
+	for id := range keys {
+		ids = append(ids, id)
+	}
+	// Deterministic order for logs/errors.
+	for i := 0; i < len(ids); i++ {
+		for j := i + 1; j < len(ids); j++ {
+			if ids[j] < ids[i] {
+				ids[i], ids[j] = ids[j], ids[i]
+			}
+		}
+	}
+	return strings.Join(ids, ",")
 }
 
 // OnboardOptions tunes Onboard; zero values are the production
@@ -320,6 +400,16 @@ func Onboard(ctx context.Context, home string, cfg Config, code string, opts Onb
 	if device == "" {
 		device = "cloud"
 	}
+	signKeys, err := cfg.mbSignKeys()
+	if err != nil {
+		return res, err
+	}
+	if len(signKeys) == 0 {
+		return res, errors.New("no MuseBridge signing key pinned (built-in pin empty and config mb_sign_pubkeys unset); refusing to knock — set mb_sign_pubkeys from MuseBridge 设置/签名密钥 or upgrade the node tool")
+	}
+	// Fingerprints up front so the user can compare them with
+	// MuseBridge while the approval is pending.
+	opts.logf("musemesh: trusting MuseBridge signing key fingerprint(s) %s (compare with MuseBridge 设置/签名密钥)", pinnedFingerprints(signKeys))
 	opts.logf("musemesh: knocking via %s, waiting for approval in MuseBridge (invite valid 30 minutes)...", knockURL)
 	resp, err := knockV2Wait(ctx, knockURL, map[string]any{
 		"code":        code,
@@ -335,6 +425,12 @@ func Onboard(ctx context.Context, home string, cfg Config, code string, opts Onb
 	if !resp.Approved {
 		return res, errors.New("pairing not approved in MuseBridge; nothing stored")
 	}
+	// Verify first, decrypt second: never open a bundle MB did
+	// not sign, however well-formed the ciphertext looks.
+	if err := verifyBundleSignature(resp, code, priv.PublicKey().Bytes(), signKeys, time.Now()); err != nil {
+		return res, err
+	}
+	opts.logf("musemesh: bundle signature verified (MuseBridge key fingerprint %s)", resp.KeyID)
 	bundle, err := decryptBundle(priv, code, resp.EphemeralPubKey, resp.Nonce, resp.Ciphertext)
 	if err != nil {
 		return res, err

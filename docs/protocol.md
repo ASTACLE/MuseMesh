@@ -37,9 +37,10 @@ pairing.go）。
   `408`，节点同码同公钥退避重试；网络错误/`429`/`5xx` 同样
   退避重试，总时限覆盖 30 分钟邀请期。错码/过期/拒绝回
   `4xx`（非 408/429）为终态，节点停止重试且不落盘。
-- 批准响应 `{approved, ephemeral_pubkey, nonce, ciphertext}`
-  （后三者 base64 标准编码）。`approved=false` 时无密文，
-  节点不落盘。
+- 批准响应 `{approved, ephemeral_pubkey, nonce, ciphertext,
+  key_id, issued_at, bundle_nonce, signature}`（密文字段与
+  signature/bundle_nonce 为 base64 标准编码）。
+  `approved=false` 时无密文，节点不落盘。
 
 加密下发（sealed box 形状）：MB 每次下发新生成临时 X25519
 密钥对，`ECDH(MB 临时私钥, node_pubkey)` 得共享秘密；
@@ -62,12 +63,47 @@ config 并传 EasyTier `--ipv4`。节点落盘口径：`access_key` 与
 分开报 `key_stored` / `verified` / `onboarded` / `network`，
 存了密钥不等于接通。
 
+### 签名钉扎（节点 v0.5.0 / MB 安全底子）
+
+sealed box 只保证「只有节点能解」，不证明发送者是 MB（任何人
+都能封给一个公钥）。v0.5.0 起下发包带 MB ed25519 签名，节点
+**先验签、后解密**，验不过拒绝且不落盘：
+
+- MB 本地生成两把下发签名钥（主钥 + 预埋备用钥），私钥
+  AES-256-GCM 加密存 MB 数据目录（本机主钥文件 0600），永不进
+  聊天/仓库/日志；公钥（主+备）钉入节点工具二进制
+  （`internal/musemesh/pinned.go`），配置 `mb_sign_pubkeys`
+  可覆盖（自建/他人 MB 用自己的钥）。无钉扎钥时节点拒绝
+  敲门，不盲信。
+- 签名字节（两边逐字节一致）：
+  `musemesh-pairing-v2-bundle\nkey_id\nissued_at\nbundle_nonce\n
+  ephemeral_pubkey\nnonce\nciphertext\nsha256(规范化邀请码)hex\n
+  node_pubkey(base64)`。绑邀请码与节点公钥，包不能挪给别的
+  邀请/节点；`issued_at` + 随机 `bundle_nonce` 防重放：节点
+  只接受 15 分钟内签发（MB 包重取窗口 10 分钟 + 时钟偏差
+  5 分钟），过期重放拒绝。
+- 敲门前节点打印信任的 MB 签名钥指纹（`key_id` =
+  sha256(公钥) 前 8 字节 hex），批准时作者可在 MB
+  `/local/v1/signing-keys`（设置/签名密钥）比对；验签通过后
+  节点再打印实际签名钥指纹。
+- 轮换：MB 本地接口 `POST /local/v1/signing-keys
+  {action:"rotate"}` 切到预埋备用钥签名并生成新备用钥；
+  节点已钉备用钥，轮换不断链。新备用钥公钥随下一版节点
+  工具发布钉入。旧主钥私钥保留但不再签名。
+- 兼容：旧节点（v0.4.1 及以前）忽略新增签名字段，照常
+  解密下发；新节点（v0.5.0+）强制验签，**必须先升级 MB
+  再升级节点**，旧 MB 的无签名包会被新节点明确拒绝。
+- 敲门限流按真实来源分桶：大阪中继转发时带
+  `X-Forwarded-For: <真实客户端>` 与
+  `X-MuseMesh-Knock-Relay: osaka`；MB 只在直连来源是大阪
+  成员地址（10.0.0.10）时才信任 XFF 分桶，直连敲门的节点
+  伪造该头无效。旧中继未带标识头时按来源地址分桶（兼容，
+  但所有经中继的敲门共享一桶），中继升级后按真实来源分开。
+
 安全边界补充：邀请码绑进 salt 与 AAD，拿到密文没有邀请码和
 节点私钥解不开；中继被攻破只能看到邀请码与公钥（邀请码单次、
-30 分钟、批准仍需作者在 MB 点），伪造下发包会因 AAD/邀请码
-不符被节点拒绝。sealed box 本身不证明发送者身份（任何人都能
-封给一个公钥），本协议靠 https 敲门入口 + 邀请码绑定 + 作者
-批准三者补齐；MB 私钥签名下发是后续可选增强，未实现不假装。
+30 分钟、批准仍需作者在 MB 点），且伪造下发包过不了签名
+钉扎。
 
 社区依据（2026-12-14 查，来源类型注明）：临时 X25519 +
 HKDF + AEAD 的 hybrid/sealed-box 构造是通行做法——libsodium
@@ -190,14 +226,31 @@ search|exec|report|watchdog/...`），接入密钥由守护从加密身份
 ## 安全边界
 
 - 控制与审计永远经 MB；节点之间无直连通道。
-- 跨账号执行逐节点默认关，每次作者批准或白名单，全审计。
+- 节点权限分档（替代五独立开关）：`report` 只汇报 /
+  `file` 可传文件（+远程文件夹只读，写入/删除档内单独开）/
+  `exec` 可执行（跨账号执行，每次作者批准或白名单）。
+  账号 `mesh.role` 为档位，旧开关字段保留兼容：无 role 的
+  旧记录按开关推导档位（不放大），MB 网关强制按「档位 +
+  开关」双判定，降档一键关全部。节点工具不感知档位。
+- MB 本地接口 `/local/` 只允许回环与大阪成员地址
+  （10.0.0.10，`MUSEBRIDGE_LOCAL_RELAY_IP` 可改/关，
+  `MUSEBRIDGE_LOCAL_ALLOW_IPS` 显式加单个 IP）；其余 Link
+  节点即使拿到会话令牌也拒绝。带会话令牌的 index.html
+  同样只发给这两类来源。手机经大阪节点看 MB 不受影响；
+  安卓 App 直连成员地址（如 10.0.0.20）需把该地址加进
+  `MUSEBRIDGE_LOCAL_ALLOW_IPS`，否则本地接口拒绝。
+- 节点注册表落盘 MB 数据目录 `mesh-nodes.json`（原子写
+  0600，30 天未见修剪，损坏隔离改名）；在线状态永远按
+  last_seen 计算，重启恢复的条目显示离线不假在线。
+- 跨账号执行逐节点默认关（report 档），每次作者批准或
+  白名单，全审计。
 - 远程文件夹默认只读；文件落点限授权目录，防路径穿越。
 
 ## 执行白名单（MB 侧行为，协议兼容）
 
 白名单是逐节点的 argv 词串列表（如 `git status`），在 MB 节点
 总控页编辑，经本地接口 `POST /local/v1/accounts/{id}/mesh` 整包
-保存矩阵权限（与五开关同一接口、同一审计 `mesh_perms`），节点
+保存矩阵权限（与权限分档同一接口、同一审计 `mesh_perms`），节点
 工具不参与、不感知。匹配口径不变：命令的开头词与条目逐词完全
 一致才免批准（后面可再带参数），含 shell 元字符
 （`; & | $ \` > < ( ) { } * ? ~ # ! % ^ " ' \ [ ]` 与换行，

@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -103,11 +104,18 @@ type fakeMBv2 struct {
 	always408     atomic.Bool
 	rejectCode    atomic.Bool
 	tamper        atomic.Bool
+	unsigned      atomic.Bool // omit the signature envelope
+	signPriv      ed25519.PrivateKey
+	signPubB64    string
 }
 
 func newFakeMB(t *testing.T) *fakeMBv2 {
 	t.Helper()
-	f := &fakeMBv2{}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeMBv2{signPriv: priv, signPubB64: base64.StdEncoding.EncodeToString(pub)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v2/pairing/exchange", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -140,6 +148,9 @@ func newFakeMB(t *testing.T) *fakeMBv2 {
 			return
 		}
 		resp := sealBundle(t, req.NodePubKey, req.Code, fakeBundle())
+		if !f.unsigned.Load() {
+			signFakeBundle(t, f.signPriv, &resp, req.Code, req.NodePubKey)
+		}
 		if f.tamper.Load() {
 			ct, _ := base64.StdEncoding.DecodeString(resp.Ciphertext)
 			ct[0] ^= 0xff
@@ -181,8 +192,31 @@ func newFakeMB(t *testing.T) *fakeMBv2 {
 	return f
 }
 
+// signFakeBundle stamps the signature envelope exactly as
+// MuseBridge signing.go does (independent reimplementation).
+func signFakeBundle(t *testing.T, priv ed25519.PrivateKey, resp *knockV2Response, code, nodePubB64 string) {
+	t.Helper()
+	pub := priv.Public().(ed25519.PublicKey)
+	resp.KeyID = KeyFingerprint(pub)
+	resp.IssuedAt = time.Now().Unix()
+	nonce := make([]byte, 16)
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		t.Fatal(err)
+	}
+	resp.BundleNonce = base64.StdEncoding.EncodeToString(nonce)
+	codeHash := sha256.Sum256([]byte(NormalizeInviteCode(code)))
+	msg := []byte(strings.Join([]string{
+		"musemesh-pairing-v2-bundle", resp.KeyID,
+		strconv.FormatInt(resp.IssuedAt, 10), resp.BundleNonce,
+		resp.EphemeralPubKey, resp.Nonce, resp.Ciphertext,
+		hex.EncodeToString(codeHash[:]), nodePubB64,
+	}, "\n"))
+	resp.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, msg))
+}
+
 func (f *fakeMBv2) config() Config {
 	cfg := DefaultConfig()
+	cfg.MBSignPubKeys = []string{f.signPubB64}
 	cfg.NodeName = "node-test"
 	cfg.Device = "cloud"
 	cfg.KnockURL = f.relay.URL + "/musemesh-knock"
@@ -358,8 +392,10 @@ func TestOnboardTamperedBundleRejected(t *testing.T) {
 	f.tamper.Store(true)
 	home := t.TempDir()
 	_, err := Onboard(context.Background(), home, f.config(), fakeCode, OnboardOptions{Sleep: instantSleep})
-	if err == nil || !strings.Contains(err.Error(), "decrypt failed") {
-		t.Fatalf("tampered bundle must fail decrypt, err=%v", err)
+	// Signature verification runs before decryption, so a
+	// tampered ciphertext is caught as a forged bundle.
+	if err == nil || !strings.Contains(err.Error(), "signature verification failed") {
+		t.Fatalf("tampered bundle must fail signature verification, err=%v", err)
 	}
 	id, _ := NewIdentityStore(home).Load()
 	if id.AccessKey != "" || id.LinkSecret != "" {

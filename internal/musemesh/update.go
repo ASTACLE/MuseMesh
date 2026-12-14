@@ -21,46 +21,95 @@ import (
 	"github.com/ASTACLE/MuseMesh/internal/procwin"
 )
 
-// Self-update (step 8). The manifest is a small JSON document
-// (full format + signing/key custody: docs/release-signing.md):
+// Self-update. The manifest is a small JSON document (full
+// format + signing/key custody: docs/release-signing.md):
 //
-//	{"version":"v0.1.1","url":"https://.../musemesh-v0.1.1-linux-amd64",
-//	 "sha256":"<hex>","signature":"<base64 ed25519 over version\nsha256\nurl>"}
+//	{"version":"v0.5.0","url":"https://.../musemesh-v0.5.0-linux-amd64",
+//	 "sha256":"<hex>","key_id":"<fingerprint>","issued_at":1234567890,
+//	 "signature":"<base64 ed25519 over the v2 signed bytes>"}
 //
-// Rules, from docs/musemesh-research.md: checksum alone is not enough
-// (same-source swap), so a signature by the pinned public key in
-// config is mandatory; the previous binary is kept as .old and a
-// failed post-update self-check rolls back. No manifest URL or no
-// public key = updates refused, honestly reported, never silent.
+// v2 signed bytes: "musemesh-update-manifest-v2\nversion\n
+// sha256-lower\nurl\nkey_id\nissued_at". Legacy manifests
+// (no key_id/issued_at, signed over version\nsha256\nurl) still
+// verify for compatibility, but new releases sign v2. The
+// signing key is separate from the MB bundle key (pinned.go):
+// compromising the online bundle key cannot sign code.
+// Rules: checksum alone is not enough (same-source swap), so a
+// signature by a pinned/configured public key is mandatory;
+// downgrades and replays of an older-than-seen version are
+// refused (highest-seen version is persisted); the previous
+// binary is kept as .old and a failed post-update self-check
+// rolls back. No manifest URL or no public key = updates
+// refused, honestly reported, never silent.
 
 type UpdateManifest struct {
 	Version   string `json:"version"`
 	URL       string `json:"url"`
 	SHA256    string `json:"sha256"`
+	KeyID     string `json:"key_id,omitempty"`
+	IssuedAt  int64  `json:"issued_at,omitempty"`
 	Signature string `json:"signature"`
 }
 
+const updateSignDomain = "musemesh-update-manifest-v2"
+
+// manifestSignedBytes is the exact signed byte string: v2 when
+// key_id/issued_at are present, legacy otherwise. Must match
+// MuseBridge signing.go signManifest and tools/sign-manifest.go.
 func manifestSignedBytes(m UpdateManifest) []byte {
+	if m.KeyID != "" || m.IssuedAt != 0 {
+		return []byte(strings.Join([]string{
+			updateSignDomain, m.Version, strings.ToLower(m.SHA256), m.URL,
+			m.KeyID, fmt.Sprint(m.IssuedAt),
+		}, "\n"))
+	}
 	return []byte(m.Version + "\n" + strings.ToLower(m.SHA256) + "\n" + m.URL)
 }
 
-// VerifyManifest checks the ed25519 signature against the pinned key.
+// VerifyManifest checks the signature against one public key.
 func VerifyManifest(m UpdateManifest, pubKeyB64 string) error {
-	if strings.TrimSpace(pubKeyB64) == "" {
-		return fmt.Errorf("no update public key pinned in config: refusing update")
+	return VerifyManifestWithKeys(m, []string{pubKeyB64})
+}
+
+// VerifyManifestWithKeys checks the signature against any of the
+// trusted keys (config + built-in pin, rotation overlap). A v2
+// manifest must name a trusted key_id; tampering with any signed
+// field (version/url/sha256/key_id/issued_at) fails verification.
+func VerifyManifestWithKeys(m UpdateManifest, pubKeysB64 []string) error {
+	keys, err := parsePubKeys(pubKeysB64)
+	if err != nil {
+		return err
 	}
-	pub, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pubKeyB64))
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return fmt.Errorf("bad update public key in config")
-	}
-	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(m.Signature))
-	if err != nil || !ed25519.Verify(ed25519.PublicKey(pub), manifestSignedBytes(m), sig) {
-		return fmt.Errorf("update manifest signature verification failed")
+	if len(keys) == 0 {
+		return fmt.Errorf("no update public key pinned (config update_pubkey empty and no built-in pin): refusing update")
 	}
 	if len(m.SHA256) != 64 || m.Version == "" || m.URL == "" {
 		return fmt.Errorf("update manifest incomplete")
 	}
-	return nil
+	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(m.Signature))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return fmt.Errorf("update manifest signature verification failed")
+	}
+	if m.KeyID != "" {
+		pub, ok := keys[m.KeyID]
+		if !ok {
+			return fmt.Errorf("update manifest signed by unknown key %s (trusted: %s): refusing", m.KeyID, pinnedFingerprints(keys))
+		}
+		if m.IssuedAt <= 0 {
+			return fmt.Errorf("update manifest missing issued_at: refusing")
+		}
+		if !ed25519.Verify(pub, manifestSignedBytes(m), sig) {
+			return fmt.Errorf("update manifest signature verification failed")
+		}
+		return nil
+	}
+	// Legacy manifest: try every trusted key.
+	for _, pub := range keys {
+		if ed25519.Verify(pub, manifestSignedBytes(m), sig) {
+			return nil
+		}
+	}
+	return fmt.Errorf("update manifest signature verification failed")
 }
 
 // validateUpdateURL allows https anywhere, http only on loopback
@@ -136,7 +185,12 @@ func updateHTTPClient(timeout time.Duration) *http.Client {
 // and RollbackUpdate restores .old if the new binary fails its
 // self-check.
 func ApplyUpdate(ctx context.Context, m UpdateManifest, pubKeyB64, exePath string) error {
-	if err := VerifyManifest(m, pubKeyB64); err != nil {
+	return ApplyUpdateWithKeys(ctx, m, []string{pubKeyB64}, exePath)
+}
+
+// ApplyUpdateWithKeys is ApplyUpdate trusting any of pubKeysB64.
+func ApplyUpdateWithKeys(ctx context.Context, m UpdateManifest, pubKeysB64 []string, exePath string) error {
+	if err := VerifyManifestWithKeys(m, pubKeysB64); err != nil {
 		return badVersion(err)
 	}
 	if err := validateUpdateURL(m.URL); err != nil {
@@ -230,8 +284,15 @@ func (d *Daemon) CheckUpdate(ctx context.Context) (*UpdateManifest, error) {
 // depend on onboarding state.
 func CheckUpdate(ctx context.Context, home string, cfg Config) (*UpdateManifest, error) {
 	d := &Daemon{home: home, cfg: cfg}
+	if strings.TrimSpace(d.cfg.UpdateManifestURL) == "off" {
+		return nil, nil // explicit opt-out
+	}
 	if strings.TrimSpace(d.cfg.UpdateManifestURL) == "" {
-		return nil, nil
+		// Default release manifest (signed; verification below is
+		// what makes a public URL safe to poll). Existing configs
+		// with an empty field get updates without hand-editing;
+		// set "off" to disable.
+		d.cfg.UpdateManifestURL = DefaultUpdateManifestURL()
 	}
 	if err := validateUpdateURL(d.cfg.UpdateManifestURL); err != nil {
 		return nil, err
@@ -252,13 +313,26 @@ func CheckUpdate(ctx context.Context, home string, cfg Config) (*UpdateManifest,
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&m); err != nil {
 		return nil, err
 	}
-	if err := VerifyManifest(m, d.cfg.UpdatePubKey); err != nil {
+	if err := VerifyManifestWithKeys(m, d.cfg.updateKeys()); err != nil {
 		return nil, err
 	}
 	if !versionNewer(m.Version, Version) {
 		return nil, nil // same or downgrade replay: refused
 	}
-	if st := d.loadUpdateState(); st.AppliedVersion == m.Version || st.cooled(m.Version, time.Now()) {
+	st := d.loadUpdateState()
+	// Anti-downgrade beyond "newer than running": a replayed old
+	// (but validly signed) manifest for a version older than the
+	// highest this node has ever seen verified is refused, so a
+	// compromised manifest host cannot roll nodes back to a
+	// known-vulnerable release they already passed.
+	if st.HighestSeenVersion != "" && versionNewer(st.HighestSeenVersion, m.Version) {
+		return nil, fmt.Errorf("update manifest %s is older than highest seen %s: refusing downgrade replay", m.Version, st.HighestSeenVersion)
+	}
+	if st.HighestSeenVersion == "" || versionNewer(m.Version, st.HighestSeenVersion) {
+		st.HighestSeenVersion = m.Version
+		d.saveUpdateState(st)
+	}
+	if st.AppliedVersion == m.Version || st.cooled(m.Version, time.Now()) {
 		return nil, nil // already applied (awaiting restart) or still cooled
 	}
 	return &m, nil
@@ -270,7 +344,12 @@ func CheckUpdate(ctx context.Context, home string, cfg Config) (*UpdateManifest,
 // the health gate (see docs/musemesh.md). A version that fails once
 // is cooled down in-process to avoid update/rollback loops.
 func (d *Daemon) updateLoop(ctx context.Context) {
-	if strings.TrimSpace(d.cfg.UpdateManifestURL) == "" {
+	if strings.TrimSpace(d.cfg.UpdateManifestURL) == "off" {
+		d.log.Printf("musemesh: auto-update disabled by config (update_manifest_url=off)")
+		return
+	}
+	if len(d.cfg.updateKeys()) == 0 {
+		d.log.Printf("musemesh: auto-update refused: no update public key pinned (config update_pubkey empty, no built-in pin)")
 		return
 	}
 	ticker := time.NewTicker(6 * time.Hour)
@@ -286,7 +365,7 @@ func (d *Daemon) updateLoop(ctx context.Context) {
 				d.log.Printf("musemesh: update: locate executable: %v", err)
 				break
 			}
-			if err := ApplyUpdate(ctx, *m, d.cfg.UpdatePubKey, exe); err != nil {
+			if err := ApplyUpdateWithKeys(ctx, *m, d.cfg.updateKeys(), exe); err != nil {
 				st := d.loadUpdateState()
 				kind := "transient"
 				cool := transientCooldown
@@ -355,6 +434,18 @@ type updateState struct {
 	AppliedVersion string         `json:"applied_version,omitempty"`
 	PendingCheck   bool           `json:"pending_check,omitempty"`
 	Cooled         cooledVersions `json:"cooled,omitempty"`
+	// HighestSeenVersion is the newest version whose manifest
+	// signature verified on this node (anti-downgrade replay).
+	HighestSeenVersion string `json:"highest_seen_version,omitempty"`
+}
+
+// DefaultUpdateManifestURL is the signed release manifest for
+// this platform, published with each GitHub Release. Polling a
+// public URL is safe only because VerifyManifestWithKeys gates
+// everything it returns.
+func DefaultUpdateManifestURL() string {
+	return "https://github.com/ASTACLE/MuseMesh/releases/latest/download/manifest-" +
+		runtime.GOOS + "-" + runtime.GOARCH + ".json"
 }
 
 // cooled reports whether version is inside its cooldown at now.

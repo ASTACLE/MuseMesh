@@ -4,6 +4,27 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.5.0 — 2026-12-14
+
+- 安全底子 1 签名钉扎：下发包带 MB ed25519 签名（主钥+预埋
+  备用钥钉入二进制，`pinned.go`；配置 `mb_sign_pubkeys` 可
+  覆盖自建 MB），节点先验签后解密，伪造/无签名/未知钥/
+  过期重放（issued_at 15 分钟窗口 + bundle_nonce）一律拒绝
+  不落盘；敲门前打印信任钥指纹供批准时与 MB 比对。
+  **升级顺序：先升 MuseBridge 再升节点**，旧节点忽略签名
+  字段兼容，新节点对旧 MB 无签名包明确拒绝。
+- 安全底子 3 自动更新签名定版：更新钥与下发钥分离（在线钥
+  不能签代码），清单 v2（key_id+issued_at 进签名，旧清单
+  兼容验签），多钥信任（钉扎+配置），防降级重放（持久化
+  最高已验签版本），默认清单地址指向本仓 Releases 签名
+  清单（`off` 可关），首启自检回滚接真签名链。签名工具
+  新增 export/import 加密备份（与 MB 导出格式互通，口令
+  不进 argv/聊天），保管/恢复流程见 docs/release-signing.md。
+- 敲门中继带来源标识（X-Forwarded-For 真实客户端 +
+  X-MuseMesh-Knock-Relay），MB 按真实来源分桶限流；
+  协议文档同步节点权限分档、/local/ 收窄、注册表落盘
+  （MB 侧实现）。
+
 ## v0.4.1 — 2026-12-14
 
 - 节点日志失控根因修复（主号节点实测 daemon.log 31MB、约
