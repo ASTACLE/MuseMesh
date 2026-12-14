@@ -440,11 +440,15 @@ type updateState struct {
 }
 
 // DefaultUpdateManifestURL is the signed release manifest for
-// this platform, published with each GitHub Release. Polling a
-// public URL is safe only because VerifyManifestWithKeys gates
-// everything it returns.
+// this platform. Manifests live in the repository (docs/manifests/)
+// so publishing one needs only a normal signed commit through the
+// mirror, no release-asset upload credential; the binary itself
+// still comes from the GitHub Release named inside the manifest.
+// Polling a public URL is safe only because VerifyManifestWithKeys
+// gates everything it returns: a tampered manifest fails the
+// signature check, and a stale one is refused by anti-downgrade.
 func DefaultUpdateManifestURL() string {
-	return "https://github.com/ASTACLE/MuseMesh/releases/latest/download/manifest-" +
+	return "https://raw.githubusercontent.com/ASTACLE/MuseMesh/main/docs/manifests/manifest-" +
 		runtime.GOOS + "-" + runtime.GOARCH + ".json"
 }
 

@@ -34,8 +34,7 @@
 | `signature` | ed25519 签名 base64，v2 签名字节 = `musemesh-update-manifest-v2\nversion\nsha256小写\nurl\nkey_id\nissued_at`（UTF-8，无尾随换行）。旧清单（无 key_id/issued_at，签 `version\nsha256\nurl`）节点仍兼容验签，新发布一律签 v2 |
 
 未知字段节点忽略且不信任；要加字段先改签名覆盖范围再发，
-不能靠未签名元数据做决定。清单文件建议随 GitHub Release
-发布，命名 `manifest-<os>-<arch>.json`（如
+不能靠未签名元数据做决定。清单文件随仓库发布在 `docs/manifests/`，命名 `manifest-<os>-<arch>.json`（如
 `manifest-linux-amd64.json`、`manifest-windows-amd64.json`），
 节点配置指向自己平台那份。将来若要一份清单多平台，再扩
 assets 结构并同步改验签。
@@ -77,7 +76,7 @@ assets 结构并同步改验签。
 
 - 更新公钥钉入节点二进制（`internal/musemesh/pinned.go`
   `PinnedUpdatePubKey`），清单地址默认
-  `https://github.com/ASTACLE/MuseMesh/releases/latest/download/manifest-<os>-<arch>.json`
+  `https://raw.githubusercontent.com/ASTACLE/MuseMesh/main/docs/manifests/manifest-<os>-<arch>.json`（清单随仓库走，签名后提交 `docs/manifests/` 即可发布，不需要发布页上传凭据；二进制仍从清单里写的 GitHub Release 地址下载）
   （`update_manifest_url` 可改，填 `off` 关自动更新）。
   配置 `update_pubkey` 与钉扎钥并行信任（轮换重叠期两把都
   认）。公钥不是秘密，但必须从可信渠道对指纹，不能从清单
@@ -116,7 +115,7 @@ assets 结构并同步改验签。
        -version vX.Y.Z -url <下载地址> -file <二进制> > manifest-<os>-<arch>.json
    ```
    口令经 stdin 或 `MUSEMESH_KEY_PASSPHRASE` 输入，不进 argv。
-   签完清单随 GitHub Release 发布；私钥文件用后删除或回
+   签完清单提交到仓库 `docs/manifests/`（默认更新地址即指向此处）；私钥文件用后删除或回
    密码管理器。MB 内私钥还在时也可用
    `{"action":"sign-manifest","version":...,"url":...,"sha256":...}`
    本地签名（仅 /local/ 回环+大阪成员+会话令牌可达）。
