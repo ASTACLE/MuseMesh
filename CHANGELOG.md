@@ -4,6 +4,12 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.5.1 — 2026-12-14
+
+- 修 Windows CI 既有红（v0.3.2 起）：端口探测只绑 0.0.0.0，
+  Windows 上回环地址被占时通配绑定仍成功、误报空闲；
+  改为通配+回环双探。无行为变化（Linux 本就如此判定）。
+
 ## v0.5.0 — 2026-12-14
 
 - 安全底子 1 签名钉扎：下发包带 MB ed25519 签名（主钥+预埋

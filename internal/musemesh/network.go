@@ -83,19 +83,24 @@ func (m *NetworkManager) ResolveCorePath() (string, error) {
 const defaultListenPort = 11010
 
 // probePortFree reports whether both TCP and UDP can bind the
-// port on all interfaces. Binding is the only honest probe: a
-// connect check cannot see a UDP occupant.
+// port. Binding is the only honest probe: a connect check
+// cannot see a UDP occupant. Both the wildcard and the loopback
+// address are probed: on Windows a wildcard bind succeeds even
+// while 127.0.0.1:port is held (and vice versa), so probing
+// only 0.0.0.0 reported occupied ports free there.
 func probePortFree(port int) bool {
-	tcp, err := net.Listen("tcp", "0.0.0.0:"+strconv.Itoa(port))
-	if err != nil {
-		return false
+	for _, host := range []string{"0.0.0.0", "127.0.0.1"} {
+		tcp, err := net.Listen("tcp", host+":"+strconv.Itoa(port))
+		if err != nil {
+			return false
+		}
+		_ = tcp.Close()
+		udp, err := net.ListenPacket("udp", host+":"+strconv.Itoa(port))
+		if err != nil {
+			return false
+		}
+		_ = udp.Close()
 	}
-	_ = tcp.Close()
-	udp, err := net.ListenPacket("udp", "0.0.0.0:"+strconv.Itoa(port))
-	if err != nil {
-		return false
-	}
-	_ = udp.Close()
 	return true
 }
 
