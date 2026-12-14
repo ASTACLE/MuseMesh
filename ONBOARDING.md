@@ -77,7 +77,7 @@ echo <邀请码> | ./musemesh onboard
 后看 `status` 排查）。
 
 子命令全集以 `./musemesh --help`（无参数运行打印 usage）为准；
-当前为 `onboard / run / knock / set-key / status /
+当前为 `onboard / run / knock / set-key / status / peers /
 install-service / update-check / version`，均可带 `--home DIR`。
 `knock` / `set-key` 是 v1 降级路径（手动填密钥），正常接入不用。
 
@@ -87,7 +87,7 @@ install-service / update-check / version`，均可带 `--home DIR`。
 
 | 字段 | 含义 | 默认/说明 |
 |---|---|---|
-| `node_name` | 节点名字（敲门自报、MB 节点卡显示） | 自己起，如账号名 |
+| `node_name` | 节点名字（敲门自报、MB 节点卡显示） | 可留空：自动生成 `主机名-<随机4位hex>` 并持久化（裸主机名在云端之间会撞名）；自己填了永不改 |
 | `device` | 设备类型自报 | 如 `cloud` |
 | `knock_url` | v2 敲门 https 入口（大阪中继，只转发密文） | 默认 `https://celiitae.dynv6.net:8443/musemesh-knock` |
 | `avatar` | 敲门自报头像（可选） | 空 |
@@ -162,6 +162,15 @@ MuseBridge 点批准后，MB 把配置包加密封给节点公钥下发，只有
 （`~/.musemesh`：config.json + 加密身份）不动，配置与身份
 保留，升级后直接 `echo <新邀请码> | ./musemesh onboard` 接入。
 
+副账号升 v0.3.2 专项：换新二进制起守护后先
+`./musemesh status` 验三件事——`network.egress` 在出网受限
+环境应为 `proxy`（v0.3.0 起出网代理进本体，不再靠手工
+隧道）、`network.listen_port` 是实际监听端口（11010 被占
+会自动顺延）、`./musemesh peers` 能列出名单。三件都对，
+再删掉旧的手工 `start-node.sh` 与它的定时兜底（cron/
+计划任务），只留守护一条常驻路径；有一件不对先留兜底、
+如实报卡在哪，不要先删后验。
+
 ## 连上验证：向 MB 报计划
 
 `run` 起来后先查状态，再经本地 API 向 MB 报一次计划验证：
@@ -170,7 +179,7 @@ MuseBridge 点批准后，MB 把配置包加密封给节点公钥下发，只有
 ./musemesh status
 curl -s http://127.0.0.1:18081/status
 curl -s -X POST http://127.0.0.1:18081/report \
-  -d '{"doing":"MuseMesh 接入验证","plan":["接入验证"]}'
+  -d '{"project":"<节点名> 接入验证","doing":"MuseMesh 接入验证","plan":["接入验证"]}'
 ```
 
 判读 `/status` 的诚实字段，不要只看进程活着：`key_stored`（存了
@@ -186,6 +195,23 @@ curl -s -X POST http://127.0.0.1:18081/report \
 接通之后干活前先报计划领任务编号，写文件/跑命令带编号（汇报闸门
 规则不变）。本地 API 与矩阵能力（文件互传、任务下发等）的用法见
 [docs/musemesh.md](docs/musemesh.md)。
+
+## 查节点名单：peers（传文件/派任务前先查）
+
+给别的节点传文件（`POST /send-file`）或派任务前，先查名单
+确认目标，不要猜名字：
+
+```sh
+./musemesh peers        # 名 / 在线 / 虚拟IP / account_id / 本节点标记
+curl -s http://127.0.0.1:18081/peers   # 本地守护转发 MB 名单接口
+```
+
+目标可填 `account_id`、账号名或节点名，MB 负责解析；
+重名多义或查无此人会明确报错，这时改填名单里的
+`account_id`（唯一无歧义）。若 `peers` 报「MuseBridge
+版本太旧，没有节点名单接口」，说明 MB 还没升到支持
+`GET /api/v1/mesh/peers` 的版本，先升 MB 再重试，升级前
+传文件只能填 `account_id`。
 
 ## 被拦住等确认时（重要）
 

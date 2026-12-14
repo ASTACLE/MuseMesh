@@ -277,6 +277,13 @@ func Onboard(ctx context.Context, home string, cfg Config, code string, opts Onb
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return OnboardResult{}, fmt.Errorf("existing identity unreadable, refusing to overwrite: %w", err)
 	}
+	// Default node name first, persisted before anything else:
+	// the knock, the already-onboarded verify report and every
+	// later restart must agree on one collision-free name
+	// (bare hostnames collide across cloud computers).
+	if err := EnsureNodeName(home, &cfg); err != nil {
+		return OnboardResult{Config: cfg}, err
+	}
 	res := OnboardResult{Config: cfg}
 	if onboardedAlready(id, cfg) && !opts.Force {
 		res.AlreadyOnboarded = true
@@ -308,14 +315,7 @@ func Onboard(ctx context.Context, home string, cfg Config, code string, opts Onb
 	if err := validateHTTPSOrLoopback(knockURL, "knock_url"); err != nil {
 		return res, err
 	}
-	name := strings.TrimSpace(cfg.NodeName)
-	if name == "" {
-		if host, herr := os.Hostname(); herr == nil && host != "" {
-			name = host
-		} else {
-			name = "musemesh-node"
-		}
-	}
+	name := strings.TrimSpace(cfg.NodeName) // EnsureNodeName above guarantees non-empty
 	device := strings.TrimSpace(cfg.Device)
 	if device == "" {
 		device = "cloud"
@@ -520,9 +520,14 @@ func verifyOnboard(ctx context.Context, home string, cfg Config, id Identity, op
 	}
 	rctx, rcancel := context.WithTimeout(vctx, 15*time.Second)
 	defer rcancel()
+	project := strings.TrimSpace(cfg.NodeName)
+	if project == "" {
+		project = "MuseMesh"
+	}
 	if _, err := mb.Report(rctx, map[string]any{
-		"doing": "MuseMesh 接入验证",
-		"plan":  []string{"接入验证"},
+		"project": project + " 接入验证",
+		"doing":   "MuseMesh 接入验证",
+		"plan":    []string{"接入验证"},
 	}); err != nil {
 		res.VerifyError = fmt.Sprintf("whoami ok but plan report failed: %v", err)
 		return

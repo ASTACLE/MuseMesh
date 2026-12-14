@@ -10,6 +10,8 @@
 package musemesh
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -238,6 +240,51 @@ func (c Config) NetworkProblem() string {
 
 // NetworkReady reports whether EasyTier can be started.
 func (c Config) NetworkReady() bool { return c.NetworkProblem() == "" }
+
+// defaultNodeName builds the generated node name: sanitized
+// hostname + "-" + 4 hex chars of entropy. The bare hostname is
+// NOT unique across cloud computers (every Muse VM reports the
+// same hostname), so two nodes onboarded with defaults collided
+// in MB's node list and name-based target resolution. The suffix
+// is generated once and persisted by EnsureNodeName, so restarts
+// and re-knocks keep the same name.
+func defaultNodeName(hostname string, entropy []byte) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(hostname) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	host := strings.Trim(b.String(), "-")
+	if host == "" {
+		host = "musemesh-node"
+	}
+	return host + "-" + hex.EncodeToString(entropy)
+}
+
+// EnsureNodeName guarantees cfg.NodeName is non-empty. A configured
+// name is never changed. An empty one gets a generated
+// hostname-<4 hex> name, persisted to config.json immediately so
+// the knock, the daemon, report project fallback and later
+// restarts all use (and keep) the same name.
+func EnsureNodeName(home string, cfg *Config) error {
+	if strings.TrimSpace(cfg.NodeName) != "" {
+		return nil
+	}
+	entropy := make([]byte, 2)
+	if _, err := rand.Read(entropy); err != nil {
+		return fmt.Errorf("generate node name suffix: %w", err)
+	}
+	host, _ := os.Hostname()
+	cfg.NodeName = defaultNodeName(host, entropy)
+	if err := SaveConfig(home, *cfg); err != nil {
+		return fmt.Errorf("persist generated node_name %q: %w", cfg.NodeName, err)
+	}
+	return nil
+}
 
 // EnsureShareDir guarantees cfg.ShareDir is set and exists. An
 // explicitly configured directory is kept (only created if missing);

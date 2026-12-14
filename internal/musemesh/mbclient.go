@@ -144,9 +144,27 @@ func retryWait(attempt int, header string) time.Duration {
 	return d
 }
 
-// do performs one JSON API call. retryable=true opts into 429
-// backoff (see above); the request body is re-sent byte-identical.
+// do performs one JSON API call and decodes the object response.
+// retryable=true opts into 429 backoff (see above); the request
+// body is re-sent byte-identical.
 func (c *MBClient) do(ctx context.Context, method, path string, body any, auth, retryable bool) (map[string]any, error) {
+	data, err := c.doBytes(ctx, method, path, body, auth, retryable)
+	if err != nil {
+		// Preserve the historical contract: a non-2xx response
+		// returns its decoded body alongside the APIError.
+		var out map[string]any
+		_ = json.Unmarshal(data, &out)
+		return out, err
+	}
+	var out map[string]any
+	_ = json.Unmarshal(data, &out)
+	return out, nil
+}
+
+// doBytes is do without the object assumption: endpoints whose
+// success body is not a JSON object (or whose envelope is still
+// settling, e.g. mesh peers) decode the raw bytes themselves.
+func (c *MBClient) doBytes(ctx context.Context, method, path string, body any, auth, retryable bool) ([]byte, error) {
 	var payload []byte
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -206,9 +224,9 @@ func (c *MBClient) do(ctx context.Context, method, path string, body any, auth, 
 			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
 				apiErr.RetryAfter = d
 			}
-			return out, apiErr
+			return data, apiErr
 		}
-		return out, nil
+		return data, nil
 	}
 }
 
@@ -334,6 +352,107 @@ func (c *MBClient) SubmitMeshJob(ctx context.Context, payload map[string]any) (m
 // MeshJobStatus polls one job this node sent or received.
 func (c *MBClient) MeshJobStatus(ctx context.Context, id string) (map[string]any, error) {
 	return c.do(ctx, http.MethodGet, "/api/v1/mesh/jobs/"+url.PathEscape(id), nil, true, true)
+}
+
+// MeshPeer is one row of the MB mesh roster (GET
+// /api/v1/mesh/peers): every account/node MB knows, so a sender
+// can pick a target by account_id, account name or node name
+// instead of guessing. Self marks the calling node.
+type MeshPeer struct {
+	AccountID string `json:"account_id"`
+	Name      string `json:"name"`
+	Online    bool   `json:"online"`
+	VirtualIP string `json:"virtual_ip"`
+	NetworkUp bool   `json:"network_up"`
+	Version   string `json:"version,omitempty"`
+	Self      bool   `json:"self"`
+}
+
+// ErrPeersUnsupported means MB answered 404 for the peers roster:
+// an MB build older than the endpoint. The message is the human
+// explanation shown to the user; branch on the sentinel, not text.
+var ErrPeersUnsupported = errors.New("MuseBridge 版本太旧，没有节点名单接口（GET /api/v1/mesh/peers 返回 404）：请先把 MuseBridge 升级到支持该接口的版本，再重试 musemesh peers；升级前传文件只能填 account_id")
+
+// MeshPeers fetches the roster. The canonical envelope is
+// {"peers":[...]}; a bare array (or nodes/accounts key) is also
+// accepted so a minor MB-side envelope difference cannot break
+// the node. A 404 maps to ErrPeersUnsupported.
+func (c *MBClient) MeshPeers(ctx context.Context) ([]MeshPeer, error) {
+	data, err := c.doBytes(ctx, http.MethodGet, "/api/v1/mesh/peers", nil, true, true)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+			return nil, ErrPeersUnsupported
+		}
+		return nil, err
+	}
+	var bare []MeshPeer
+	if json.Unmarshal(data, &bare) == nil {
+		return bare, nil
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(data, &env); err != nil {
+		return nil, fmt.Errorf("mesh peers response is not JSON: %w", err)
+	}
+	for _, key := range []string{"peers", "nodes", "accounts"} {
+		raw, ok := env[key]
+		if !ok {
+			continue
+		}
+		var peers []MeshPeer
+		if err := json.Unmarshal(raw, &peers); err != nil {
+			return nil, fmt.Errorf("mesh peers %q is not a list: %w", key, err)
+		}
+		return peers, nil
+	}
+	return nil, fmt.Errorf("mesh peers response has no peers list: %s", strings.TrimSpace(string(data)))
+}
+
+// FormatPeers renders the roster as a plain table for
+// `musemesh peers`: name, online state, virtual IP, account_id
+// (the unambiguous send-file target) and a self marker.
+func FormatPeers(peers []MeshPeer) string {
+	if len(peers) == 0 {
+		return "（名单为空：MB 还没有任何节点）\n"
+	}
+	// Display width, not bytes: CJK names are double-width and
+	// fmt's %-Ns pads by byte count, which would skew the table.
+	width := func(s string) int {
+		w := 0
+		for _, r := range s {
+			if r > 0x2e7f {
+				w += 2
+			} else {
+				w++
+			}
+		}
+		return w
+	}
+	pad := func(s string, w int) string {
+		if d := w - width(s); d > 0 {
+			return s + strings.Repeat(" ", d)
+		}
+		return s
+	}
+	nameW, ipW := width("NAME"), width("VIRTUAL_IP")
+	for _, p := range peers {
+		nameW = max(nameW, width(p.Name))
+		ipW = max(ipW, width(p.VirtualIP))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s  %s  %s  %s\n", pad("NAME", nameW), pad("ONLINE", 6), pad("VIRTUAL_IP", ipW), "ACCOUNT_ID")
+	for _, p := range peers {
+		online := "离线"
+		if p.Online {
+			online = "在线"
+		}
+		self := ""
+		if p.Self {
+			self = "  * 本节点"
+		}
+		fmt.Fprintf(&b, "%s  %s  %s  %s%s\n", pad(p.Name, nameW), pad(online, 6), pad(p.VirtualIP, ipW), p.AccountID, self)
+	}
+	return b.String()
 }
 
 // SendMeshFile uploads a local file to the MB spool for delivery to a

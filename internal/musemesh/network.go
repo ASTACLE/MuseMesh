@@ -3,6 +3,7 @@ package musemesh
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,12 +36,17 @@ type NetworkManager struct {
 	secret func() string
 	Home   string // node state dir; embedded core extracts under Home/bin
 
-	mu      sync.Mutex
-	egress  *egressPlan // active outbound plan (forwarders live here)
-	cmd     *exec.Cmd
-	done    chan struct{} // closed when the core process exits
-	started time.Time
-	lastErr string
+	mu     sync.Mutex
+	egress *egressPlan // active outbound plan (forwarders live here)
+	// listenPort is the EasyTier listener port chosen at Start
+	// (default 11010, shifted when occupied). probePort is the
+	// free-port probe, injectable for tests.
+	listenPort int
+	probePort  func(port int) bool
+	cmd        *exec.Cmd
+	done       chan struct{} // closed when the core process exits
+	started    time.Time
+	lastErr    string
 }
 
 func NewNetworkManager(cfg NetworkConfig, secret func() string) *NetworkManager {
@@ -70,11 +76,57 @@ func (m *NetworkManager) ResolveCorePath() (string, error) {
 	return "", fmt.Errorf("easytier-core not found (set network.core_path)")
 }
 
+// defaultListenPort is EasyTier's stock listener port. A cloud
+// computer may already run another EasyTier on it (the main
+// account's VM does), so Start probes and shifts instead of
+// letting the core die on bind.
+const defaultListenPort = 11010
+
+// probePortFree reports whether both TCP and UDP can bind the
+// port on all interfaces. Binding is the only honest probe: a
+// connect check cannot see a UDP occupant.
+func probePortFree(port int) bool {
+	tcp, err := net.Listen("tcp", "0.0.0.0:"+strconv.Itoa(port))
+	if err != nil {
+		return false
+	}
+	_ = tcp.Close()
+	udp, err := net.ListenPacket("udp", "0.0.0.0:"+strconv.Itoa(port))
+	if err != nil {
+		return false
+	}
+	_ = udp.Close()
+	return true
+}
+
+// pickListenPort returns the first free port at or after
+// preferred (scanning 100 ports), so an occupied 11010 shifts
+// deterministically to the next free port.
+func pickListenPort(preferred int, probe func(port int) bool) (int, error) {
+	if probe == nil {
+		probe = probePortFree
+	}
+	for port := preferred; port < preferred+100 && port <= 65535; port++ {
+		if probe(port) {
+			return port, nil
+		}
+	}
+	return 0, fmt.Errorf("no free EasyTier listen port in %d-%d (all occupied?)", preferred, preferred+99)
+}
+
 // Args builds the easytier-core argument list. Exported for tests and
 // for the status endpoint; contains no secret by construction.
-func (m *NetworkManager) Args() []string { return m.argsWithPeers(m.cfg.Peers) }
+func (m *NetworkManager) Args() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	port := m.listenPort
+	if port <= 0 {
+		port = defaultListenPort
+	}
+	return m.argsWithPeers(m.cfg.Peers, port)
+}
 
-func (m *NetworkManager) argsWithPeers(peers []string) []string {
+func (m *NetworkManager) argsWithPeers(peers []string, listenPort int) []string {
 	n := m.cfg
 	args := []string{
 		"--console-log-level", "warn",
@@ -83,6 +135,14 @@ func (m *NetworkManager) argsWithPeers(peers []string) []string {
 		"--bind-device", "false",
 		"--disable-ipv6", "true",
 		"--rpc-portal", "127.0.0.1:" + strconv.Itoa(n.RPCPort),
+		// Explicit listeners (verified against easytier-core
+		// --help and a live core: repeated --listeners with
+		// tcp://+udp:// URLs binds both). Naming the port is
+		// what makes the 11010-occupied shift possible, and
+		// tcp+udp only drops the stock ws/wg listeners this
+		// no-tun node never serves.
+		"--listeners", fmt.Sprintf("tcp://0.0.0.0:%d", listenPort),
+		"--listeners", fmt.Sprintf("udp://0.0.0.0:%d", listenPort),
 		"--port-forward", fmt.Sprintf("tcp://127.0.0.1:%d/%s:%d", n.ForwardPort, n.MBVirtualIP, n.MBPort),
 	}
 	if n.VirtualIP != "" {
@@ -124,7 +184,17 @@ func (m *NetworkManager) Start(ctx context.Context) error {
 		m.lastErr = err.Error()
 		return err
 	}
-	cmd := exec.CommandContext(ctx, core, m.argsWithPeers(plan.peers)...)
+	// Re-probed on every start (self-heal included): another
+	// EasyTier may have taken 11010 since the last run. The
+	// probe/bind race is inherent; if the core still dies on
+	// bind, heartbeat restart re-probes.
+	port, err := pickListenPort(defaultListenPort, m.probePort)
+	if err != nil {
+		plan.close()
+		m.lastErr = err.Error()
+		return err
+	}
+	cmd := exec.CommandContext(ctx, core, m.argsWithPeers(plan.peers, port)...)
 	procwin.Hide(cmd) // no console flash if ever run on Windows
 	cmd.Env = append(os.Environ(), "ET_NETWORK_SECRET="+secret)
 	cmd.Stdout = os.Stderr
@@ -138,6 +208,7 @@ func (m *NetworkManager) Start(ctx context.Context) error {
 		m.egress.close() // core-exit race: never orphan old forwarders
 	}
 	m.egress = plan
+	m.listenPort = port
 	m.cmd = cmd
 	m.done = make(chan struct{})
 	m.started = time.Now()
@@ -201,6 +272,7 @@ type NetworkStatus struct {
 	NetworkName string    `json:"network_name,omitempty"`
 	VirtualIP   string    `json:"virtual_ip,omitempty"`
 	Peers       []string  `json:"peers,omitempty"`
+	ListenPort  int       `json:"listen_port,omitempty"` // actual EasyTier listener port while running
 	Args        []string  `json:"args,omitempty"`
 	Egress      string    `json:"egress,omitempty"`       // direct | proxy (active plan)
 	EgressProxy string    `json:"egress_proxy,omitempty"` // redacted scheme://host
@@ -218,13 +290,18 @@ func (m *NetworkManager) Status() NetworkStatus {
 	if m.runningLocked() {
 		st.Running = true
 		st.Since = m.started
+		st.ListenPort = m.listenPort
+		peers := m.cfg.Peers
 		if m.egress != nil {
-			st.Args = m.argsWithPeers(m.egress.peers)
+			peers = m.egress.peers
 			st.Egress = m.egress.mode
 			st.EgressProxy = m.egress.proxyLabel
-		} else {
-			st.Args = m.Args()
 		}
+		port := m.listenPort
+		if port <= 0 {
+			port = defaultListenPort
+		}
+		st.Args = m.argsWithPeers(peers, port)
 	}
 	return st
 }

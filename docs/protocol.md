@@ -107,11 +107,54 @@ Bearer 接入密钥鉴权（密钥经 v2 加密下发或 v1 安全对话框进�
 - `POST /api/v1/node/status` 节点状态上报（总控页真数据）
 - `POST /api/v1/node/jobs/claim` 领任务
 - `POST /api/v1/node/jobs/{id}/result` 回任务结果
+- `GET /api/v1/mesh/peers` 节点名单（见下「目标解析与 peers」）
 - `POST /api/v1/mesh/submit` 提交矩阵任务（文件/远程文件夹/
   任务描述/跨账号执行请求，MB 审批路由）
 - `GET /api/v1/mesh/jobs/{id}` 查矩阵任务状态
 - `POST /api/v1/mesh/send-file` 文件上传（MB 中继暂存）
 - `GET /api/v1/mesh/files/{job_id}` 接收方下载
+
+## 目标解析与 peers 名单（节点工具 v0.3.2）
+
+真机教训：`send-file` 传目标名字被 MB 404——旧 MB 只认
+`account_id`，发送方无从知道对方 id。根治分两半：MB 做目标
+解析 + 名单接口，节点工具提供 `peers` 命令与本地转发。
+
+- `GET /api/v1/mesh/peers`（Bearer 鉴权）→
+  `{"peers":[{account_id, name, online, virtual_ip,
+  network_up, version, self}]}`，`self=true` 为调用节点自己。
+  节点工具：`musemesh peers` 打印名单（名/在线/虚拟 IP/
+  account_id/self 标记），优先问本地守护 `GET /peers`
+  （守护转发 MB），守护不在时用已存密钥直连 MB。旧 MB 无此
+  接口回 404，节点工具人话报错提示先升级 MuseBridge，
+  不把裸 404 甩给用户；升级前传文件只能填 `account_id`。
+- 目标解析：`POST /api/v1/mesh/send-file` 的 `to` 与
+  `POST /api/v1/mesh/submit` 的目标字段接受 `account_id`、
+  账号名、节点名三者；MB 先按 `account_id` 精确匹配，再按
+  账号名/节点名唯一匹配。无匹配或多义（重名）明确报错，
+  发送方先 `musemesh peers` 查名单、改填 `account_id`
+  （唯一无歧义）重试，不要猜。
+- 默认节点名防重名：`config.node_name` 为空时，节点工具在
+  onboard/守护启动/敲门前生成 `主机名-<随机 4 位 hex>`
+  并立即持久化到 config（重启、重敲复用同名）。裸主机名
+  在云端电脑之间会撞（两台都是同一主机名），不再使用；
+  已配置的名字永不改。
+- EasyTier 监听端口避让：节点工具启动组网前探测默认
+  11010（TCP+UDP 都要能绑），被占（如本机已有另一个
+  EasyTier）则顺延到下一个空闲端口（扫描 100 个），以
+  `--listeners tcp://0.0.0.0:PORT --listeners
+  udp://0.0.0.0:PORT` 显式传给 easytier-core（参数形状经
+  core `--help` 与真 core 双绑实测）；只开 tcp+udp，不开
+  官方默认的 ws/wg 监听。每次启动（含自恢复重启）重新
+  探测；实际端口报在守护 `/status` 的
+  `network.listen_port`（仅运行中）。
+- 报计划带任务名：守护转发 `POST /report` 时，payload 无
+  `project`（或为空串）则补 `<节点名> 任务`，MB 不再显示
+  未命名任务；调用方给了 `project` 永不覆盖。onboard
+  验证报计划带 `project: "<节点名> 接入验证"`。
+
+以上为兼容变化（新增接口与可选行为，旧节点不受影响），
+协议仍为 v2/v1 并行口径不变。
 
 ## 安全边界
 

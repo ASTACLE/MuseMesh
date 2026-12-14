@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,7 @@ import (
 // Loopback API (127.0.0.1 only, no credentials leave the machine):
 //
 //	GET  /status    node + network + MB reachability, honestly split
+//	GET  /peers     forward the MB mesh roster (send-file targets)
 //	POST /report    forward a report payload to MuseBridge
 //	POST /watch     {dir, task_id} set sentinel target
 //	POST /knock     {code} pairing exchange (blocks until MB decides)
@@ -51,6 +53,9 @@ type Daemon struct {
 }
 
 func NewDaemon(home string, cfg Config, logger *log.Logger) (*Daemon, error) {
+	if err := EnsureNodeName(home, &cfg); err != nil {
+		logger.Printf("musemesh: node_name setup failed: %v", err)
+	}
 	if err := EnsureShareDir(home, &cfg); err != nil {
 		logger.Printf("musemesh: share_dir setup failed: %v", err)
 	}
@@ -160,6 +165,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", d.handleStatus)
+	mux.HandleFunc("/peers", d.handlePeers)
 	mux.HandleFunc("/report", d.handleReport)
 	mux.HandleFunc("/watch", d.handleWatch)
 	mux.HandleFunc("/knock", d.handleKnock)
@@ -199,6 +205,46 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, d.Status())
 }
 
+// handlePeers: GET /peers forwards the MB mesh roster so the
+// local Muse can pick a send-file/submit target by name or id.
+// An old MB without the endpoint surfaces the human upgrade hint
+// from MeshPeers, not a bare 404.
+func (d *Daemon) handlePeers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	peers, err := d.mb.MeshPeers(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	if peers == nil {
+		peers = []MeshPeer{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"peers": peers})
+}
+
+// ensureReportProject fills a missing/blank project with
+// "<node name> 任务" so MB never shows an unnamed task for
+// reports that only carried doing/plan. A caller-supplied
+// project is never overwritten.
+func ensureReportProject(payload map[string]any, nodeName string) {
+	if p, ok := payload["project"].(string); ok && strings.TrimSpace(p) != "" {
+		return
+	}
+	if _, present := payload["project"]; present {
+		if _, isStr := payload["project"].(string); !isStr {
+			return // non-string: leave for MB to validate
+		}
+	}
+	name := strings.TrimSpace(nodeName)
+	if name == "" {
+		name = "MuseMesh"
+	}
+	payload["project"] = name + " 任务"
+}
+
 func (d *Daemon) handleReport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -209,6 +255,7 @@ func (d *Daemon) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "bad json: " + err.Error()})
 		return
 	}
+	ensureReportProject(payload, d.cfg.NodeName)
 	out, err := d.mb.Report(r.Context(), payload)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "mb": out})

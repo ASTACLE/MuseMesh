@@ -4,6 +4,28 @@
 `-ldflags -X github.com/ASTACLE/MuseMesh/internal/musemesh.Version=...`
 注入二进制。
 
+## v0.3.2 — 2026-12-14
+
+- 文件互传目标根治（节点侧；MB 侧目标解析同步修）：新增
+  `musemesh peers` 查 MB 节点名单（名/在线/虚拟 IP/
+  account_id/self 标记，`GET /api/v1/mesh/peers`），守护
+  本地 API 加 `GET /peers` 转发；旧 MB 无此接口回 404 时
+  人话报错提示先升级 MuseBridge。传文件/派任务目标可填
+  account_id/账号名/节点名由 MB 解析（docs/protocol.md）。
+- 默认节点名防重名：`node_name` 为空时 onboard/守护/敲门
+  前生成 `主机名-<随机 4 位 hex>` 并持久化到 config，
+  重启复用；裸主机名在云端电脑之间撞名不再使用，已配置
+  的名字不改。
+- EasyTier 监听端口自动避让：启动前探测默认 11010
+  （TCP+UDP），被占顺延空闲端口，以显式
+  `--listeners tcp://0.0.0.0:PORT --listeners
+  udp://0.0.0.0:PORT` 传 core（参数经 core --help 与真
+  core 双绑实测；只开 tcp+udp，不再开官方默认 ws/wg
+  监听）；`status` 报 `network.listen_port` 实际端口。
+- 报计划带任务名：守护转发 `/report` 无 `project` 时补
+  `<节点名> 任务`（给了不覆盖），onboard 验证报计划带
+  `<节点名> 接入验证`，MB 不再显示未命名任务。
+
 ## v0.3.1 — 2026-12-14
 
 - 真机反馈修复：onboard/守护启动自动建默认共享目录

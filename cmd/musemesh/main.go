@@ -12,6 +12,7 @@
 //	musemesh set-key             read access key (and optional link secret)
 //	                             from stdin, store encrypted; never argv
 //	musemesh status              print local daemon /status, or offline state
+//	musemesh peers               print the MB mesh roster (send-file targets)
 //	musemesh version
 package main
 
@@ -52,6 +53,8 @@ func main() {
 		err = cmdSetKey(os.Args[2:])
 	case "status":
 		err = cmdStatus(os.Args[2:])
+	case "peers":
+		err = cmdPeers(os.Args[2:])
 	case "install-service":
 		err = cmdInstallService(os.Args[2:])
 	case "update-check":
@@ -69,7 +72,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: musemesh <onboard|run|knock|set-key|status|install-service|update-check|version> [--home DIR]")
+	fmt.Fprintln(os.Stderr, "usage: musemesh <onboard|run|knock|set-key|status|peers|install-service|update-check|version> [--home DIR]")
 	fmt.Fprintln(os.Stderr, "  onboard [--force] [--no-verify] [--run]   invite code from stdin; knock v2, decrypt bundle, store, verify")
 	fmt.Fprintln(os.Stderr, "  knock / set-key                           legacy v1 fallback, secrets from stdin")
 }
@@ -172,6 +175,9 @@ func cmdKnock(args []string) error {
 	}
 	if code == "" {
 		return fmt.Errorf("invite code required on stdin")
+	}
+	if err := musemesh.EnsureNodeName(home, &cfg); err != nil {
+		return err
 	}
 	mb := musemesh.NewMBClient(cfg.MBURL, func() string { return "" })
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
@@ -287,6 +293,61 @@ func cmdStatus(args []string) error {
 		return nil
 	}
 	fmt.Println(string(data))
+	return nil
+}
+
+// cmdPeers prints the MB mesh roster (name / online / virtual IP
+// / account_id / self) so send-file and submit targets can be
+// picked by name or id instead of guessed. It asks the local
+// daemon first (GET /peers, which forwards with the node's key);
+// with no daemon it calls MB directly with the stored key, and
+// says so plainly when MB is unreachable that way (the MB
+// address is usually the daemon's EasyTier forward).
+func cmdPeers(args []string) error {
+	home, cfg, _, err := loadHome(args, nil)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// Daemon first.
+	client := &http.Client{Timeout: 10 * time.Second}
+	if resp, derr := client.Get("http://" + cfg.Listen + "/peers"); derr == nil {
+		data, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if resp.StatusCode == http.StatusOK {
+			var out struct {
+				Peers []musemesh.MeshPeer `json:"peers"`
+			}
+			if jerr := json.Unmarshal(data, &out); jerr != nil {
+				return fmt.Errorf("daemon /peers response unreadable: %w", jerr)
+			}
+			fmt.Print(musemesh.FormatPeers(out.Peers))
+			return nil
+		}
+		var out struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(data, &out)
+		if out.Error != "" {
+			return errors.New(out.Error)
+		}
+		return fmt.Errorf("daemon /peers http %d", resp.StatusCode)
+	}
+	// No daemon: direct MB with the stored key.
+	id, _ := musemesh.NewIdentityStore(home).Load()
+	mb := musemesh.NewMBClient(cfg.MBURL, func() string { return id.AccessKey })
+	peers, err := mb.MeshPeers(ctx)
+	if err != nil {
+		if errors.Is(err, musemesh.ErrPeersUnsupported) {
+			return err
+		}
+		return fmt.Errorf("%w（守护没在跑时 MB 地址通常是守护的组网转发口，连不上先 `musemesh run` 再重试）", err)
+	}
+	fmt.Print(musemesh.FormatPeers(peers))
 	return nil
 }
 

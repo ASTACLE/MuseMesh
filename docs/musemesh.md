@@ -32,6 +32,7 @@ go build -o musemesh ./cmd/musemesh
 | `musemesh knock [--home DIR]` | v1 降级敲门：邀请码从 stdin 读，等作者在 MB 点批准；批准不回凭证 |
 | `musemesh set-key [--home DIR]` | v1 降级：从 stdin 读密钥存加密身份：第 1 行接入密钥，第 2 行可选 Link 密码（空行保留原值） |
 | `musemesh status [--home DIR]` | 打印本地守护 `/status`；守护没起时报磁盘上的诚实状态（`daemon_reachable=false`、`verified=false` 未检查），不编 liveness |
+| `musemesh peers [--home DIR]` | 打印 MB 节点名单（名/在线/虚拟 IP/account_id/self），传文件/派任务前查目标；旧 MB 无名单接口时人话提示升 MB |
 | `musemesh update-check [--home DIR]` | 只报告有没有验签通过的新版，不自行替换；未接入状态也能跑 |
 | `musemesh version` | 打印版本 |
 
@@ -107,8 +108,9 @@ P2P 直连不承诺：打不通经大阪中继兜底，直连/中继以实测为
 
 | 接口 | 作用 |
 |---|---|
-| `GET /status` | 节点诚实状态（字段见「故障排查」） |
-| `POST /report` | 汇报转发到 MB（body 同 MB 汇报：`doing` / `plan` / `task_id` / `actions` / `waiting` 等）；返回带 `task_id` 时自动记为当前任务 |
+| `GET /status` | 节点诚实状态（字段见「故障排查」；`network.listen_port` 为 EasyTier 实际监听端口，11010 被占自动顺延） |
+| `GET /peers` | 转发 MB 节点名单（`GET /api/v1/mesh/peers`），供传文件/派任务选目标 |
+| `POST /report` | 汇报转发到 MB（body 同 MB 汇报：`project` / `doing` / `plan` / `task_id` / `actions` / `waiting` 等；无 `project` 时守护补 `<节点名> 任务`）；返回带 `task_id` 时自动记为当前任务 |
 | `POST /watch {"dir","task_id"}` | 声明哨兵要盯的项目目录与任务 |
 | `POST /knock {"code"}` | 经守护敲门（邀请码在 body 里，同样等 MB 批准） |
 

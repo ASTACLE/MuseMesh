@@ -91,11 +91,13 @@ func sealBundle(t *testing.T, nodePubB64, code string, bundle PairingBundle) kno
 }
 
 type fakeMBv2 struct {
-	srv       *httptest.Server
-	relay     *httptest.Server
-	exchanges atomic.Int32
-	reports   atomic.Int32
-	pubkeys   []string
+	srv          *httptest.Server
+	relay        *httptest.Server
+	exchanges    atomic.Int32
+	reports      atomic.Int32
+	pubkeys      []string
+	names        []string
+	reportBodies []map[string]any
 	// behavior knobs
 	knock408First int32 // answer 408 this many times first
 	always408     atomic.Bool
@@ -122,6 +124,7 @@ func newFakeMB(t *testing.T) *fakeMBv2 {
 		}
 		n := f.exchanges.Add(1)
 		f.pubkeys = append(f.pubkeys, req.NodePubKey)
+		f.names = append(f.names, req.Name)
 		if req.Protocol != 2 || req.NodePubKey == "" || req.Name == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "bad v2 knock"})
@@ -159,6 +162,9 @@ func newFakeMB(t *testing.T) *fakeMBv2 {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.reportBodies = append(f.reportBodies, body)
 		f.reports.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{"task_id": "t-verify"})
 	})
